@@ -1,5 +1,20 @@
 # UnlockServer
 
+> [!IMPORTANT]
+> 本分支（`liaocl`）是基于上游（upstream）的自定义修改分支，不是上游官方代码。
+>
+> - 相较上游的修改点见下方清单。
+> - 本分支会不定时同步上游，同步后需重新验证修改点。
+> - 这些修改由 AI 辅助开发，未经完整代码审查，因此不向上游提交 PR，以免污染上游代码。
+> - 后续新增修改点会同步补充到下方清单。
+
+## 相较上游的修改点（`liaocl` 分支）
+
+- 新增 `AGENTS.md`，记录个人 fork 的分支、构建、README 维护、敏感数据与同步上游约定。
+- README 顶部新增本声明块和修改点清单。
+
+> 构建状态：未验证。本机缺少 .NET Framework 4.8 targeting pack、Visual Studio / Build Tools 和 `NETFX 4.8 Tools`，现有 `scripts/build-wpf.ps1` 尚未实际运行。
+
 用附近的蓝牙设备自动锁定 / 解锁 Windows 的小工具。
 
 WPF 版（v2.3.2）在 [`UnlockServer.Wpf`](UnlockServer.Wpf)：支持多设备、本机直接解锁（凭据提供程序），以及 BLE 广播近场检测。
