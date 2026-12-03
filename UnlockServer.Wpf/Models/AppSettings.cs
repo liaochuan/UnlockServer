@@ -201,7 +201,8 @@ namespace UnlockServer.Models
         }
 
         /// <summary>
-        /// 信号丢失超时（秒）。超过该时间未见新广播则视为离开。
+        /// 信号新鲜窗口（秒）。超过该时间未见新广播就不再显示 RSSI、也不能据此解锁。
+        /// 判“离开”用的是更长的在场窗口（BLE 30 秒 / 经典 20 秒），避免收不到广播就误锁。
         /// </summary>
         public int PresenceTimeout
         {

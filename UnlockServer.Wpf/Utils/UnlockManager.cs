@@ -114,6 +114,9 @@ namespace UnlockServer
                 {
                     _bluetooth.BluetoothType = bletype;
                     _bluetooth.PinAddresses(_bound.Where(x => x.Enabled).Select(x => x.Address));
+                    _bluetooth.SetMaintainedAddresses(
+                        _bound.Where(x => x.Enabled && x.MaintainConnection && x.BluetoothType != 1)
+                            .Select(x => x.Address));
                 }
                 LogHelper.WriteLine($"绑定设备 {_bound.Count} 台，扫描模式 {bletype}");
             }
@@ -138,13 +141,18 @@ namespace UnlockServer
                 _bluetooth = UnlockServer.Services.BluetoothService.Shared;
                 _bluetooth.BluetoothType = bletype;
                 _bluetooth.PinAddresses(_bound.Where(x => x.Enabled).Select(x => x.Address));
+                _bluetooth.SetMaintainedAddresses(
+                    _bound.Where(x => x.Enabled && x.MaintainConnection && x.BluetoothType != 1)
+                        .Select(x => x.Address));
                 sessionSwitchClass.SessionLockAction = () =>
                 {
                     LocalUnlock.ClearUnlockHint();
+                    LocalUnlock.ClearPresence();
                     _bluetooth?.NotifySessionLocked();
                 };
                 sessionSwitchClass.SessionUnlockAction = () =>
                 {
+                    LocalUnlock.ClearPresence();
                     lock (lockLock)
                     {
                         _seenNearbyAfterManualUnlock = false;
@@ -209,6 +217,8 @@ namespace UnlockServer
                 _monitorCancellation?.Cancel();
                 _monitorCancellation = null;
                 DismissPending();
+                // 保持连接只在监控期间生效：停止监控时释放 GATT 会话。
+                _bluetooth?.SetMaintainedAddresses(Array.Empty<string>());
                 sessionSwitchClass?.Close();
                 if (_ownsScan)
                 {
@@ -288,6 +298,7 @@ namespace UnlockServer
                 int scanSilence = _bluetooth.ScanSilenceSeconds;
                 int inRangeCount = 0;
                 int freshInRangeCount = 0;
+                int presentCount = 0;
                 short bestRssi = -100;
 
                 foreach (var bound in enabled)
@@ -300,7 +311,12 @@ namespace UnlockServer
                     string status;
                     bool connected = _bluetooth.IsAddressConnected(bound.Address);
                     bool hasRecentSignal = found != null && found.HasRecentSignal(now, presenceTimeout);
+                    bool hasPresence = found != null && found.HasRecentPresence(now, presenceTimeout);
+                    bool hadJudgement = _inRangeByAddress.TryGetValue(bound.Address, out var previousInRange);
                     bool freshHere = false;
+                    // 设备级在场证据：连接、新鲜信号或仍在在场窗口内。
+                    // 扫描停摆时沿用上次状态只用于推迟锁屏，不能当作“在附近”展示。
+                    bool reportPresent = false;
 
                     if (hasRecentSignal)
                         rssi = found.Rssi;
@@ -309,19 +325,27 @@ namespace UnlockServer
                     {
                         inRange = true;
                         freshHere = true;
+                        reportPresent = true;
                         status = rssi > -100 ? $"{rssi} dBm · 已连接" : "已连接";
                     }
                     else if (hasRecentSignal)
                     {
-                        _inRangeByAddress.TryGetValue(bound.Address, out var previous);
-                        inRange = rssi > -100 && ApplyHysteresis(bound.Address, rssi, previous);
+                        inRange = rssi > -100 && ApplyHysteresis(bound.Address, rssi, previousInRange);
                         freshHere = inRange;
+                        reportPresent = inRange;
                         status = $"{rssi} dBm";
+                    }
+                    else if (hasPresence && (!hadJudgement || previousInRange))
+                    {
+                        // 收不到广播但仍在在场窗口内：只延长上一次的“在场”判定，避免误锁。
+                        // 上一次已因信号太弱判为离开时，静默不能把它翻回在场。
+                        inRange = true;
+                        reportPresent = true;
+                        status = "在附近 · 信号已过期";
                     }
                     else
                     {
-                        inRange = !islocked && !scanHealthy &&
-                            _inRangeByAddress.TryGetValue(bound.Address, out var previous) && previous;
+                        inRange = !islocked && !scanHealthy && hadJudgement && previousInRange;
                         status = !scanHealthy || found?.LastSeen == DateTime.MinValue
                             ? "正在寻找"
                             : found == null ? "不在附近" : "已离开";
@@ -329,21 +353,31 @@ namespace UnlockServer
 
                     _inRangeByAddress[bound.Address] = inRange;
                     if (inRange) inRangeCount++;
+                    if (reportPresent) presentCount++;
                     if (freshHere)
                     {
                         freshInRangeCount++;
                         if (rssi > bestRssi) bestRssi = rssi;
                     }
 
-                    UpdateDevicePresence?.Invoke(bound.Address, rssi, freshHere, status);
+                    UpdateDevicePresence?.Invoke(bound.Address, rssi, reportPresent, status);
                 }
 
                 bool isInRange = requireAllDevices ? inRangeCount == enabled.Count : inRangeCount > 0;
                 bool freshInRange = requireAllDevices ? freshInRangeCount == enabled.Count : freshInRangeCount > 0;
+                bool isPresent = requireAllDevices ? presentCount == enabled.Count : presentCount > 0;
                 _combinedInRange = isInRange;
 
-                var title = BuildPresenceSummary(enabled, freshInRangeCount, bestRssi, freshInRange, scanHealthy);
-                UpdategRssi?.Invoke(title, freshInRange);
+                // 锁屏且设备最新信号可用时，允许锁屏上按 Enter 直接提交。
+                // 只有启用本机解锁且已保存凭据时才授权，避免绕过用户开关。
+                LocalUnlock.UpdatePresence(
+                    useLocalUnlock && LocalUnlock.CanUnlock() && islocked && !_userCancelledUnlock,
+                    freshInRange);
+
+                // 展示的 dBm 只来自新鲜观测；混有“在场但过期”的设备时不再附加强度。
+                var title = BuildPresenceSummary(enabled, presentCount,
+                    presentCount == freshInRangeCount ? bestRssi : (short)-100, isPresent, scanHealthy);
+                UpdategRssi?.Invoke(title, isPresent);
 
                 var shouldLog = (DateTime.Now - _lastTickLog).TotalSeconds >= 15;
                 if (shouldLog)
@@ -377,19 +411,21 @@ namespace UnlockServer
                     UserCancelPending();
                     return;
                 }
-                if (!isautolock && !isautounlock)
-                {
-                    DismissPending();
-                    return;
-                }
-
                 if (LocalUnlock.ConsumeUnlockCancel())
                 {
+                    // 取消后保持到设备离开：自动解锁与 Enter 都不再触发。
+                    _userCancelledUnlock = true;
                     if (_pending == PendingKind.Unlock)
                     {
                         UserCancelPending();
                         return;
                     }
+                }
+
+                if (!isautolock && !isautounlock)
+                {
+                    DismissPending();
+                    return;
                 }
 
                 if (isInRange)
@@ -400,8 +436,9 @@ namespace UnlockServer
                     _userCancelledLock = false;
                     if (_pending == PendingKind.Lock)
                         DismissPending();
-                    if (_deviceEnteredTime == null)
+                    if (freshInRange && _deviceEnteredTime == null)
                     {
+                        // 解锁延迟只在“信号新鲜”时开始累计：仅在场的静默期不算进入。
                         _deviceEnteredTime = DateTime.Now;
                         LogHelper.WriteLine("设备进入范围，开始解锁计时");
                     }

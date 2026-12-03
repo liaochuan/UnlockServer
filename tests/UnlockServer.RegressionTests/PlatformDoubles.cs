@@ -88,7 +88,18 @@ namespace UnlockServer
             var result = ClickUnlock; ClickUnlock = false; return result;
         }
         public static bool ConsumeUnlockCancel() => false;
+        public static bool PresenceLocked, PresencePresent;
         public static void ClearUnlockHint() { }
+        public static void UpdatePresence(bool authorized, bool present)
+        {
+            PresenceLocked = authorized;
+            PresencePresent = authorized && present;
+        }
+        public static void ClearPresence()
+        {
+            PresenceLocked = false;
+            PresencePresent = false;
+        }
         public static void WriteUnlockHint(string hint, uint? sessionId = null) { Hint = hint; HintSession = sessionId; }
         public static void ClearUnlockWarn() { }
         public static void WriteUnlockWarn(int seconds) { }
@@ -123,14 +134,21 @@ namespace UnlockServer.Services
     {
         public static BluetoothService Shared { get; } = new BluetoothService();
         public readonly List<BluetoothDeviceModel> Devices = new List<BluetoothDeviceModel>();
+        public readonly HashSet<string> Maintained = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public int Users, BluetoothType, ScanSilenceSeconds;
-        public bool Stall, IsRefreshing;
+        public bool Stall, IsRefreshing, Connected;
         public bool IsScanning => Users > 0;
         public void AddScanUser(bool discovery = false) { Users++; }
         public void RemoveScanUser(bool discovery = false) { Users--; }
         public void PinAddresses(IEnumerable<string> addresses) { }
-        public bool IsAddressConnected(string address) => false;
-        public bool LooksLikeScanStall() => Stall;
+        public void SetMaintainedAddresses(IEnumerable<string> addresses)
+        {
+            Maintained.Clear();
+            if (addresses != null)
+                foreach (var address in addresses) Maintained.Add(address);
+        }
+        public bool IsAddressConnected(string address) => Connected;
+        public bool LooksLikeScanStall() => Stall && !Connected;
         public List<BluetoothDeviceModel> GetDevices() => new List<BluetoothDeviceModel>(Devices);
         public void RestartWatchers(string reason) { }
         public void NotifySessionLocked() { }

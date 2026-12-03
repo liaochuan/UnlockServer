@@ -25,8 +25,15 @@
 - 测试脚本：
   - `scripts/test-provider-protocol.ps1`：需要 Visual Studio v143，编译并运行 `tests/UnlockServer.Provider.Tests`。
   - `scripts/test-windows-service.ps1 -Configuration <Debug|Release>`：依赖已构建的 WPF 输出。
-- 仓库没有安装包/发布脚本（MSIX、Inno Setup 等），也没有签名配置。
-- 本机（2026-12-02）环境缺失：未安装 .NET SDK（仅有 6.0 / 8.0 运行时）、Visual Studio / `vswhere`、.NET Framework 4.8 targeting pack、`NETFX 4.8 Tools`。现有脚本无法在本机完成构建，**构建未验证**。
+- 便携包脚本：`scripts/package-portable.ps1`
+  - 默认先执行 `scripts/build-wpf.ps1 -Configuration Release -WithProvider`，再打包。
+  - `-Configuration Debug|Release`，默认 `Release`；`-SkipBuild` 跳过构建，直接打包现有输出。
+  - 产物：`dist\UnlockServer-<版本>-portable\` 和同名 `.zip`，压缩包内包含 `使用说明.txt`。
+  - 校验 `UnlockServer.exe`、`UnlockServer.Provider.dll`、`InTheHand.Net.Bluetooth.dll`、`Interop.TaskScheduler.dll`，缺失时失败。
+  - 示例：`powershell -ExecutionPolicy Bypass -File scripts\package-portable.ps1`
+- 仓库没有 MSIX / Inno Setup 安装包脚本，也没有签名配置；`package-portable.ps1` 只生成便携 zip，不是安装程序。
+- 本机（2026-12-03）已验证环境：VS Build Tools 2026 安装在 `E:\Code\SDK\VSBuildTools2026`，含 v143 14.44.35207 和 Windows SDK 10.0.26100.0；.NET Framework 4.8 targeting pack / SDK 已安装；.NET SDK 11.0.100 可用。
+- 已验证：`scripts/package-portable.ps1` 成功构建 Release + Provider，生成 `dist\UnlockServer-2.4.1.0-portable.zip`；`scripts/test-provider-protocol.ps1` 全部通过。
 - 补齐方式：安装 Visual Studio Build Tools（.NET 桌面生成工具 + .NET Framework 4.8 targeting pack）；需要构建 Provider 时再勾选「使用 C++ 的桌面开发」（v143）。安装后运行上面的示例命令验证。
 
 ### README 维护

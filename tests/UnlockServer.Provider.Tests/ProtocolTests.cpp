@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <string>
+#include <vector>
 #include <cstdio>
 #include <stdexcept>
 
@@ -47,10 +48,38 @@ static std::string Read(const std::wstring& path)
     ReadUtf8File(path.c_str(), raw, sizeof(raw));
     return raw;
 }
-static void SaveDummyCredential()
+static std::wstring CurrentUserSid()
 {
-    const char value[] = ".\nProtocolTestUser\nNotARealPassword\nS-1-5-21-1-2-3-1001";
-    DATA_BLOB input = { sizeof(value) - 1, (BYTE*)value }, encrypted = {};
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return L"";
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::wstring result;
+    if (size)
+    {
+        std::vector<BYTE> buffer(size);
+        if (GetTokenInformation(token, TokenUser, buffer.data(), size, &size))
+        {
+            auto* user = (TOKEN_USER*)buffer.data();
+            LPWSTR text = nullptr;
+            if (ConvertSidToStringSidW(user->User.Sid, &text) && text)
+            {
+                result = text;
+                LocalFree(text);
+            }
+        }
+    }
+    CloseHandle(token);
+    return result;
+}
+
+static void SaveDummyCredential(const wchar_t* sidOverride = nullptr)
+{
+    std::wstring sid = sidOverride ? std::wstring(sidOverride) : CurrentUserSid();
+    char sidUtf8[128] = {};
+    WideCharToMultiByte(CP_UTF8, 0, sid.c_str(), -1, sidUtf8, sizeof(sidUtf8), nullptr, nullptr);
+    std::string value = std::string(".\nProtocolTestUser\nNotARealPassword\n") + sidUtf8;
+    DATA_BLOB input = { (DWORD)value.size(), (BYTE*)value.data() }, encrypted = {};
     Check(CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_LOCAL_MACHINE, &encrypted) != FALSE,
         "protect synthetic test data");
     HANDLE file = TestCreateFile(kCredPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -108,6 +137,55 @@ int wmain(int argc, wchar_t** argv)
         CoTaskMemFree(data.rgbSerialization);
         cred->ReportResult(0, 0, &text, &icon);
         Check(Read(kResultPath) == std::to_string(token) + "|ok", "successful authentication acknowledges original token");
+
+        // 属主校验：请求文件属主与保存的账户 SID 不一致时必须拒绝提交。
+        token = NowDotNetTicks(); Request(token);
+        SaveDummyCredential(L"S-1-5-21-9-9-9-1001");
+        cred->GetSerialization(&response, &data, &text, &icon);
+        Check(response == CPGSR_NO_CREDENTIAL_NOT_FINISHED && !data.rgbSerialization,
+            "request for an untrusted account is rejected");
+        DeleteFileW(kReqPath.c_str());
+        SaveDummyCredential();
+
+        // 锁屏上按 Enter：后台写入的短时在场标记可独立放行一次提交。
+        testConsole = CurrentSessionId();
+        g_presenceBlockedUntil = 0;
+        DeleteFileW(kPresencePath.c_str());
+        Check(!HasFreshPresence(), "no presence file disables manual submit");
+        cred->GetSerialization(&response, &data, &text, &icon);
+        Check(response == CPGSR_NO_CREDENTIAL_NOT_FINISHED, "missing presence must not submit");
+
+        char presence[64] = {};
+        sprintf_s(presence, "%llu", NowDotNetTicks() + 8ULL * 10000000ULL);
+        Check(WriteTextFile(kPresencePath.c_str(), presence), "write isolated presence");
+        Check(HasFreshPresence(), "fresh presence recognized");
+        cred->GetSerialization(&response, &data, &text, &icon);
+        Check(response == CPGSR_RETURN_CREDENTIAL_FINISHED && data.rgbSerialization,
+            "fresh presence authorizes manual enter submit");
+        SecureZeroMemory(data.rgbSerialization, data.cbSerialization);
+        CoTaskMemFree(data.rgbSerialization);
+        cred->ReportResult(0, 0, &text, &icon);
+
+        testConsole = CurrentSessionId() + 10;
+        sprintf_s(presence, "%llu", NowDotNetTicks() + 8ULL * 10000000ULL);
+        Check(WriteTextFile(kPresencePath.c_str(), presence), "rewrite presence for remote check");
+        cred->GetSerialization(&response, &data, &text, &icon);
+        Check(response == CPGSR_NO_CREDENTIAL_NOT_FINISHED, "remote lock screen cannot use local presence");
+        testConsole = CurrentSessionId();
+
+        sprintf_s(presence, "%llu", NowDotNetTicks() + 9ULL * 10000000ULL);
+        Check(WriteTextFile(kPresencePath.c_str(), presence) && HasFreshPresence(), "9s presence accepted");
+        sprintf_s(presence, "%llu", NowDotNetTicks() + 11ULL * 10000000ULL);
+        Check(WriteTextFile(kPresencePath.c_str(), presence) && !HasFreshPresence(), "beyond tolerance rejected");
+
+        sprintf_s(presence, "%llu", NowDotNetTicks() - 10000000ULL);
+        Check(WriteTextFile(kPresencePath.c_str(), presence), "write expired presence");
+        Check(!HasFreshPresence(), "expired presence rejected");
+        sprintf_s(presence, "%llu", NowDotNetTicks() + 60ULL * 10000000ULL);
+        Check(WriteTextFile(kPresencePath.c_str(), presence), "write far-future presence");
+        Check(!HasFreshPresence(), "far-future presence rejected");
+        DeleteFileW(kPresencePath.c_str());
+
         cred->Release();
         printf("Provider protocol tests passed without calling Windows logon.\n");
         return 0;

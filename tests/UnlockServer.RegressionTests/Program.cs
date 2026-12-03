@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -28,12 +29,15 @@ class Program
         BluetoothService.Shared.Stall = false;
         BluetoothService.Shared.Users = 0;
         BluetoothService.Shared.BluetoothType = 2;
+        BluetoothService.Shared.Connected = false;
+        BluetoothService.Shared.Maintained.Clear();
         WanClient.Locks = WanClient.Unlocks = 0;
         ToastService.Last = null;
         LocalUnlock.ClickUnlock = LocalUnlock.Available = false;
         LocalUnlock.UnlockResult = true;
         LocalUnlock.Requests = 0;
         LocalUnlock.Hint = null;
+        LocalUnlock.PresenceLocked = LocalUnlock.PresencePresent = false;
         LocalUnlock.RequestedSession = LocalUnlock.HintSession = null;
     }
     static UnlockManager Manager()
@@ -288,6 +292,150 @@ class Program
                     File.WriteAllText(console.PathFor("result"), File.ReadAllText(console.PathFor("req")) + "|fail"), 2),
                     "authentication failure reported success");
             });
+        });
+        Test("presence window is longer than the fresh-signal window", () =>
+        {
+            var now = DateTime.Now;
+            var ble = new BluetoothDeviceModel { Address = Address, Type = "BLE", LastSeen = now.AddSeconds(-20) };
+            var classic = new BluetoothDeviceModel { Address = Address, Type = "Classic", LastSeen = now.AddSeconds(-20) };
+            var nullType = new BluetoothDeviceModel { Address = Address, Type = null, LastSeen = now.AddSeconds(-20) };
+            Assert(ble.HasRecentPresence(now, 8), "BLE presence window did not extend 20s silence");
+            Assert(!ble.HasRecentSignal(now, 8), "fresh-signal window must stay at the configured timeout");
+            Assert(classic.HasRecentPresence(now, 8), "Classic presence window did not extend 20s silence");
+            Assert(!ble.HasRecentPresence(now.AddSeconds(11), 8), "BLE presence window must be bounded at 30s");
+            Assert(nullType.HasRecentPresence(now, 8), "null type must fall back to BLE");
+            Assert(new BluetoothDeviceModel { Type = "", LastSeen = now.AddSeconds(-25) }.HasRecentPresence(now, 8),
+                "empty type must fall back to BLE");
+            Assert(!new BluetoothDeviceModel { Type = "Classic", LastSeen = now.AddSeconds(-21) }.HasRecentPresence(now, 8),
+                "Classic presence window must end after 20s");
+            Assert(!new BluetoothDeviceModel { Type = "BLE" }.HasRecentPresence(now, 8), "never-seen device is not present");
+            Assert(ble.PresenceSilenceSeconds == 30 && classic.PresenceSilenceSeconds == 20, "per-type windows wrong");
+            Assert(new BluetoothDeviceModel { Type = "BLE", LastSeen = now.AddSeconds(-50) }.HasRecentPresence(now, 60),
+                "configured timeout must extend the presence window");
+        });
+        Test("silent but present device does not start the lock countdown", () =>
+        {
+            var manager = Manager();
+            Nearby();
+            BluetoothService.Shared.Devices[0].LastSeen = DateTime.Now.AddSeconds(-20);
+            Tick(manager);
+            Assert(Get(manager, "_pending").ToString() == "None" && Get(manager, "_deviceLeftTime") == null,
+                "20s BLE silence started locking");
+            Expire(manager); Tick(manager);
+            Assert(WanClient.Locks == 0, "20s BLE silence locked the session");
+        });
+        Test("presence window still ends for a device that really left", () =>
+        {
+            var manager = Manager();
+            Nearby();
+            BluetoothService.Shared.Devices[0].LastSeen = DateTime.Now.AddSeconds(-45);
+            Tick(manager);
+            Assert(Get(manager, "_deviceLeftTime") != null, "45s silence must count as away");
+            Expire(manager); Tick(manager);
+            Assert(WanClient.Locks == 1, "45s silence did not lock");
+        });
+        Test("device card reports presence while RSSI is stale", () =>
+        {
+            var manager = Manager();
+            bool? cardNearby = null;
+            bool? summaryNearby = null;
+            manager.UpdateDevicePresence = (_, _, nearby, _) => cardNearby = nearby;
+            manager.UpdategRssi = (_, nearby) => summaryNearby = nearby;
+            Nearby();
+            BluetoothService.Shared.Devices[0].LastSeen = DateTime.Now.AddSeconds(-20);
+            Tick(manager);
+            Assert(cardNearby == true && summaryNearby == true, "presence was reported as absent");
+        });
+        Test("connected device stays present without any fresh advertisement", () =>
+        {
+            var manager = Manager();
+            bool? cardNearby = null;
+            manager.UpdateDevicePresence = (_, _, nearby, _) => cardNearby = nearby;
+            Nearby();
+            BluetoothService.Shared.Devices[0].LastSeen = DateTime.Now.AddMinutes(-1);
+            BluetoothService.Shared.Connected = true;
+            Tick(manager);
+            Assert(cardNearby == true && Get(manager, "_deviceLeftTime") == null, "connected device reported absent");
+        });
+        Test("weak last reading cannot be revived by the presence window", () =>
+        {
+            var manager = Manager();
+            Nearby();
+            BluetoothService.Shared.Devices[0].Rssi = -85;
+            Tick(manager);
+            Assert(Get(manager, "_inRangeByAddress") is System.Collections.Generic.Dictionary<string, bool> map &&
+                map.TryGetValue(Address, out var weak) && !weak, "weak reading must count as away");
+            Set(manager, "_deviceLeftTime", (DateTime?)DateTime.Now.AddMinutes(-4));
+            BluetoothService.Shared.Devices[0].LastSeen = DateTime.Now.AddSeconds(-20);
+            Tick(manager);
+            Assert(Get(manager, "_pending").ToString() == "Lock", "presence window revived a weak last reading");
+        });
+        Test("click unlock during presence-only window is refused as away", () =>
+        {
+            var manager = Manager();
+            Nearby();
+            BluetoothService.Shared.Devices[0].LastSeen = DateTime.Now.AddSeconds(-20);
+            LocalUnlock.Available = LocalUnlock.ClickUnlock = true;
+            Tick(manager);
+            Assert(LocalUnlock.Requests == 0 && LocalUnlock.Hint == "away",
+                "presence-only window authorized an unlock without fresh signal");
+        });
+        Test("maintained addresses follow enabled devices only", () =>
+        {
+            var manager = Manager();
+            manager.SetBoundDevices(new[]
+            {
+                new BoundDevice { Address = Address, Enabled = true, MaintainConnection = true },
+                new BoundDevice { Address = "11:22:33:44:55:66", Enabled = false, MaintainConnection = true },
+                new BoundDevice { Address = "AA:AA:AA:AA:AA:AA", Enabled = true, MaintainConnection = false },
+                new BoundDevice { Address = "CC:CC:CC:CC:CC:CC", Enabled = true, MaintainConnection = true, BluetoothType = 1 }
+            });
+            Assert(BluetoothService.Shared.Maintained.SetEquals(new[] { Address }),
+                "maintained set must contain exactly the enabled+opted-in device");
+        });
+        Test("maintain connection persists and defaults to off", () =>
+        {
+            var path = Path.Combine(Path.GetTempPath(), "unlock-device-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                var ser = new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(List<BoundDevice>));
+                using (var fs = File.Create(path))
+                    ser.WriteObject(fs, new List<BoundDevice> { new BoundDevice { Address = Address, MaintainConnection = true } });
+                using (var fs = File.OpenRead(path))
+                {
+                    var loaded = (List<BoundDevice>)ser.ReadObject(fs);
+                    Assert(loaded[0].MaintainConnection, "MaintainConnection did not persist");
+                }
+                File.WriteAllText(path, "[{\"Address\":\"AA:BB:CC:DD:EE:FF\",\"Enabled\":true}]");
+                using (var fs = File.OpenRead(path))
+                {
+                    var loaded = (List<BoundDevice>)ser.ReadObject(fs);
+                    Assert(!loaded[0].MaintainConnection, "missing field must default to false");
+                }
+            }
+            finally { File.Delete(path); }
+        });
+        Test("presence only publishes when local unlock is enabled", () =>
+        {
+            var manager = Manager();
+            manager.sessionSwitchClass.IsLocked = true;
+            Nearby();
+            Tick(manager);
+            Assert(!LocalUnlock.PresencePresent, "presence must not publish without saved credentials");
+
+            LocalUnlock.Available = true;
+            Tick(manager);
+            Assert(LocalUnlock.PresenceLocked && LocalUnlock.PresencePresent, "presence marker not published");
+
+            manager.useLocalUnlock = false;
+            Tick(manager);
+            Assert(!LocalUnlock.PresencePresent, "presence must follow the local unlock switch");
+
+            manager.useLocalUnlock = true;
+            Tick(manager);
+            manager.sessionSwitchClass.IsLocked = false;
+            Tick(manager);
+            Assert(!LocalUnlock.PresencePresent, "presence marker must clear when unlocked");
         });
         Console.WriteLine("All regression scenarios passed (OS/Bluetooth side effects simulated).");
     }

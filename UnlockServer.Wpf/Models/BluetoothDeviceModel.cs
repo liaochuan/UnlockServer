@@ -10,6 +10,12 @@ namespace UnlockServer.Models
     {
         public const int MinimumPresenceTimeoutSeconds = 8;
 
+        /// <summary>BLE 设备静默多久仍算在场。广播间隔可能长达数十秒，不能按 RSSI 新鲜度判定离开。</summary>
+        public const int BlePresenceSilenceSeconds = 30;
+
+        /// <summary>经典蓝牙设备静默多久仍算在场。已连接时由连接状态覆盖此窗口。</summary>
+        public const int ClassicPresenceSilenceSeconds = 20;
+
         public BluetoothDeviceModel Copy()
         {
             return new BluetoothDeviceModel
@@ -111,6 +117,22 @@ namespace UnlockServer.Models
         {
             return LastSeen != DateTime.MinValue && LastSeen <= now &&
                 (now - LastSeen).TotalSeconds <= Math.Max(timeoutSeconds, MinimumPresenceTimeoutSeconds);
+        }
+
+        /// <summary>当前设备类型对应的在场静默窗口（秒）。</summary>
+        public int PresenceSilenceSeconds =>
+            string.Equals(Type, "Classic", StringComparison.OrdinalIgnoreCase)
+                ? ClassicPresenceSilenceSeconds
+                : BlePresenceSilenceSeconds;
+
+        /// <summary>
+        /// 在场判定：窗口按设备类型放宽，允许短时间收不到广播但仍视为在附近。
+        /// 与 <see cref="HasRecentSignal"/> 的区别是后者决定 RSSI 是否可信、能否据此解锁。
+        /// </summary>
+        public bool HasRecentPresence(DateTime now, int timeoutSeconds)
+        {
+            return LastSeen != DateTime.MinValue && LastSeen <= now &&
+                (now - LastSeen).TotalSeconds <= Math.Max(timeoutSeconds, PresenceSilenceSeconds);
         }
 
         /// <summary>

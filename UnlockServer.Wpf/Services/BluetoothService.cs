@@ -2,12 +2,14 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using UnlockServer.Models;
 using UnlockServer;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Advertisement;
+using Windows.Devices.Bluetooth.GenericAttributeProfile;
 using Windows.Devices.Enumeration;
 using Windows.Foundation.Metadata;
 using InTheHand.Net.Sockets;
@@ -56,6 +58,14 @@ namespace UnlockServer.Services
             new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, byte> _classicConnections =
             new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        // 按设备保持 GATT 连接：让“已连接”成为稳定在场证据。
+        private readonly ConcurrentDictionary<string, GattSession> _gattSessions =
+            new ConcurrentDictionary<string, GattSession>(StringComparer.OrdinalIgnoreCase);
+        private volatile HashSet<string> _maintained = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, byte> _sessionPending =
+            new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, bool> _sessionActive =
+            new ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         private readonly object _scanLock = new object();
         private readonly System.Timers.Timer _cleanupTimer;
         private readonly System.Timers.Timer _keepAliveTimer;
@@ -71,6 +81,7 @@ namespace UnlockServer.Services
         private DateTime _lastAdvRestart = DateTime.MinValue;
         private DateTime _lastWatcherRestart = DateTime.MinValue;
         private DateTime _lastPinnedAttach = DateTime.MinValue;
+        private DateTime _lastSessionRetry = DateTime.MinValue;
         private DateTime _holdUntil = DateTime.MinValue;
         private DateTime _stallSince = DateTime.MinValue;
         private int? _pinnedAttachGeneration;
@@ -157,6 +168,32 @@ namespace UnlockServer.Services
             }
         }
 
+        /// <summary>
+        /// 需要保持 GATT 连接的地址（与绑定设备的「保持连接」开关同步）。
+        /// 默认空集合，关闭时不改变原有广播检测行为。
+        /// </summary>
+        public void SetMaintainedAddresses(IEnumerable<string> addresses)
+        {
+            var next = new HashSet<string>(
+                (addresses ?? Enumerable.Empty<string>()).Select(BluetoothDiscover.NormalizeAddress)
+                    .Where(n => !string.IsNullOrEmpty(n)),
+                StringComparer.OrdinalIgnoreCase);
+            var same = next.SetEquals(_maintained);
+            _maintained = next;
+
+            foreach (var address in _gattSessions.Keys.ToArray())
+            {
+                if (!next.Contains(address))
+                    ReleaseGattSession(address);
+            }
+
+            if (!same)
+                LogHelper.WriteLine($"保持连接设备: {(next.Count == 0 ? "无" : string.Join(", ", next))}");
+
+            foreach (var address in next)
+                StartGattSession(address);
+        }
+
         public bool IsAddressConnected(string address)
         {
             var n = BluetoothDiscover.NormalizeAddress(address);
@@ -188,6 +225,29 @@ namespace UnlockServer.Services
             }
             else if (_classicConnections.ContainsKey(n)) return true;
             return false;
+        }
+
+        /// <summary>该传输上已持有对象报告的链路状态。扫描事件不能覆盖这里的真实连接。</summary>
+        private bool IsHeldConnected(string n, string type)
+        {
+            if (string.IsNullOrEmpty(n)) return false;
+            if (type == "BLE")
+                return _heldLe.TryGetValue(n, out var le) && IsLeConnected(le);
+            return _heldClassic.TryGetValue(n, out var classic) && IsClassicConnected(classic);
+        }
+
+        private static bool IsLeConnected(BluetoothLEDevice device)
+        {
+            if (device == null) return false;
+            try { return device.ConnectionStatus == BluetoothConnectionStatus.Connected; }
+            catch { return false; }
+        }
+
+        private static bool IsClassicConnected(BluetoothDevice device)
+        {
+            if (device == null) return false;
+            try { return device.ConnectionStatus == BluetoothConnectionStatus.Connected; }
+            catch { return false; }
         }
 
         // A bounded presence grace, not the watchdog's retry condition. Silence
@@ -399,8 +459,12 @@ namespace UnlockServer.Services
                 {
                     if (!IsCurrentWatcher(watcher, type) ||
                         !endpoints.TryGetValue(update.Id, out var info)) return;
+                    var address = GetAddressFromDeviceInfo(info);
                     endpoints.Remove(update.Id);
-                    SetWatcherConnection(GetAddressFromDeviceInfo(info), type, false);
+                    // 端点从枚举里消失不等于链路断开（扫描重启、驱动缓存都会触发）。
+                    // 该传输上已持有的设备以 ConnectionStatus 为准，避免把仍在连接的手机判成离线。
+                    if (!IsHeldConnected(address, type))
+                        SetWatcherConnection(address, type, false);
                 }
             };
             watcher.EnumerationCompleted += (s, e) =>
@@ -661,6 +725,16 @@ namespace UnlockServer.Services
                     (DateTime.Now - _lastPinnedAttach).TotalSeconds >= RecoveryIntervalSeconds &&
                     _pinned.Any(address => !_heldLe.ContainsKey(address) && !_heldClassic.ContainsKey(address)))
                     AttachPinnedDevices();
+                if (_maintained.Count > 0 && (DateTime.Now - _lastSessionRetry).TotalSeconds >= 30)
+                {
+                    // 会话建立失败（设备暂时不可达等）时低频重试，不阻塞扫描。
+                    _lastSessionRetry = DateTime.Now;
+                    foreach (var address in _maintained)
+                    {
+                        if (!_gattSessions.ContainsKey(address))
+                            StartGattSession(address);
+                    }
+                }
             }
             catch (Exception ex) { LogHelper.WriteLine($"蓝牙扫描恢复失败: {ex.Message}"); }
             finally { Monitor.Exit(_scanLock); }
@@ -750,6 +824,8 @@ namespace UnlockServer.Services
                         ReleaseHeldLe(address);
                         throw;
                     }
+                    if (_maintained.Contains(address))
+                        StartGattSession(address);
                 }
             }
         }
@@ -844,10 +920,141 @@ namespace UnlockServer.Services
                 ReleaseHeldLe(key);
             foreach (var key in _heldClassic.Keys.ToArray())
                 ReleaseHeldClassic(key);
+            foreach (var key in _gattSessions.Keys.ToArray())
+                ReleaseGattSession(key);
+        }
+
+        private void StartGattSession(string address)
+        {
+            if (string.IsNullOrEmpty(address) || _gattSessions.ContainsKey(address)) return;
+            if (!_sessionPending.TryAdd(address, 0)) return;
+            Task.Run(async () =>
+            {
+                try { await EnsureGattSessionAsync(address).ConfigureAwait(false); }
+                catch (Exception ex) { LogHelper.WriteLine($"保持 GATT 连接失败 {address}: {ex.Message}"); }
+                finally { _sessionPending.TryRemove(address, out _); }
+            });
+        }
+
+        private async Task EnsureGattSessionAsync(string address)
+        {
+            if (string.IsNullOrEmpty(address)) return;
+            if (!_maintained.Contains(address) || _gattSessions.ContainsKey(address)) return;
+            if (!ApiInformation.IsTypePresent("Windows.Devices.Bluetooth.GenericAttributeProfile.GattSession"))
+                return;
+            if (!_heldLe.TryGetValue(address, out var device) || device == null) return;
+
+            GattSession session = null;
+            try
+            {
+                var deviceId = CreateDeviceId(device.DeviceId);
+                if (deviceId == null) return;
+
+                session = await GattSession.FromDeviceIdAsync(deviceId).AsTask().ConfigureAwait(false);
+                if (session == null) return;
+
+                // 先开启再入表：setter 抛异常时不会留下“存在但不可用”的条目。
+                session.MaintainConnection = true;
+
+                if (!_maintained.Contains(address) || !_gattSessions.TryAdd(address, session))
+                {
+                    session.MaintainConnection = false;
+                    session.Dispose();
+                    return;
+                }
+
+                // 入表后开关可能已被关闭，按最新意图回收。
+                if (!_maintained.Contains(address))
+                {
+                    ReleaseGattSession(address);
+                    return;
+                }
+
+                try { session.SessionStatusChanged += OnGattSessionStatusChanged; } catch { }
+                LogHelper.WriteLine($"已保持 GATT 连接: {address}");
+            }
+            catch (Exception ex)
+            {
+                if (session != null)
+                {
+                    try { session.MaintainConnection = false; } catch { }
+                    try { session.Dispose(); } catch { }
+                }
+                LogHelper.WriteLine($"保持 GATT 连接失败 {address}: {ex.Message}");
+            }
+        }
+
+        private void OnGattSessionStatusChanged(GattSession sender, GattSessionStatusChangedEventArgs args)
+        {
+            if (sender == null) return;
+            string address = null;
+            foreach (var entry in _gattSessions)
+            {
+                if (ReferenceEquals(entry.Value, sender)) { address = entry.Key; break; }
+            }
+            if (address == null) return;
+
+            if (args.Status == GattSessionStatus.Active)
+            {
+                _sessionActive[address] = true;
+                return;
+            }
+
+            // 只有“曾经连上又被系统关闭”（解绑、关闭蓝牙、适配器重置）才回收；
+            // 设备暂时不在范围内时保持会话，让系统自己重连。
+            if (_sessionActive.TryRemove(address, out var wasActive) && wasActive)
+                ReleaseGattSession(address);
+        }
+
+        private void ReleaseGattSession(string address)
+        {
+            _sessionActive.TryRemove(address, out _);
+            if (!_gattSessions.TryRemove(address, out var session) || session == null) return;
+            try { session.SessionStatusChanged -= OnGattSessionStatusChanged; } catch { }
+            // WinRT 断开是同步调用，放到后台避免在 UI 线程或扫描锁内卡顿。
+            Task.Run(() =>
+            {
+                try { session.MaintainConnection = false; } catch { }
+                try { session.Dispose(); } catch { }
+            });
+            LogHelper.WriteLine($"已释放 GATT 连接: {address}");
+        }
+
+        // 仓库内 Windows.winmd 较旧，BluetoothDeviceId 上缺少 FromId；
+        // 运行时系统投影有该方法，缺失时只禁用保持连接，不影响广播检测。
+        private static readonly MethodInfo DeviceIdFromId = ResolveDeviceIdFromId();
+
+        private static MethodInfo ResolveDeviceIdFromId()
+        {
+            try
+            {
+                var type = Type.GetType("Windows.Devices.Bluetooth.BluetoothDeviceId, Windows, ContentType=WindowsRuntime");
+                return type?.GetMethod("FromId", BindingFlags.Public | BindingFlags.Static,
+                    null, new[] { typeof(string) }, null);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static BluetoothDeviceId CreateDeviceId(string id)
+        {
+            if (string.IsNullOrEmpty(id) || DeviceIdFromId == null) return null;
+            try
+            {
+                return DeviceIdFromId.Invoke(null, new object[] { id }) as BluetoothDeviceId;
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine($"BluetoothDeviceId.FromId 失败: {ex.Message}");
+                return null;
+            }
         }
 
         private void ReleaseHeldLe(string address)
         {
+            ReleaseGattSession(address);
             if (!_heldLe.TryRemove(address, out var dev) || dev == null) return;
             try { dev.ConnectionStatusChanged -= OnHeldLeConnectionChanged; } catch { }
             try { dev.Dispose(); } catch { }

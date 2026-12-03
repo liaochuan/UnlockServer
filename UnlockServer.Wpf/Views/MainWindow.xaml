@@ -255,6 +255,19 @@
                                                     </TextBlock.Style>
                                                 </TextBlock>
                                                 <CheckBox Content="启用" IsChecked="{Binding Enabled}" Style="{StaticResource ToggleSwitchStyle}" FontSize="11" Margin="0,6,0,0"/>
+                                                <CheckBox Content="保持连接" IsChecked="{Binding MaintainConnection}" FontSize="11" Margin="0,4,0,0"
+                                                          ToolTip="与设备保持 GATT 连接，断开即视为离开。手环同时只能连接一个设备，开启后手机 App 可能断开。">
+                                                    <CheckBox.Style>
+                                                        <Style TargetType="CheckBox" BasedOn="{StaticResource ToggleSwitchStyle}">
+                                                            <Setter Property="Visibility" Value="Visible"/>
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding BluetoothType}" Value="1">
+                                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </CheckBox.Style>
+                                                </CheckBox>
                                             </StackPanel>
                                             <Button Grid.Column="3" Content="移除" Style="{StaticResource GhostButtonStyle}"
                                                     Command="{Binding DataContext.RemoveDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}"
@@ -295,7 +308,7 @@
                             <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
                         <TextBlock Text="本机解锁" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}"/>
-                        <TextBlock Grid.Row="1" Text="填写 Windows 登录密码（不是 PIN），启用后锁屏可直接解开。"
+                        <TextBlock Grid.Row="1" Text="填写 Windows 登录密码（不是 PIN），启用后锁屏可直接解开。如果该账户只能用 PIN / 指纹 / 面容登录，此方式会失败。"
                                    FontSize="11" Foreground="{StaticResource TextDisabledBrush}" TextWrapping="Wrap" Margin="0,4,0,8"/>
                         <Grid Grid.Row="2" Margin="0,0,0,8">
                             <Grid.ColumnDefinitions>
@@ -442,7 +455,7 @@
                             </Border>
                             <Border Style="{StaticResource SettingFieldStyle}" Margin="6,0,0,0">
                                 <Grid>
-                                    <TextBlock Text="滞后 / 丢失" Style="{StaticResource SettingLabelStyle}"/>
+                                    <TextBlock Text="滞后 / 新鲜" Style="{StaticResource SettingLabelStyle}"/>
                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                                         <TextBox Text="{Binding Settings.HysteresisDb, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource SettingValueBoxStyle}" Width="36"/>
                                         <TextBlock Text="dB" Style="{StaticResource SettingUnitStyle}" Margin="4,0,8,0"/>

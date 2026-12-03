@@ -12,8 +12,14 @@
 
 - 新增 `AGENTS.md`，记录个人 fork 的分支、构建、README 维护、敏感数据与同步上游约定。
 - README 顶部新增本声明块和修改点清单。
+- 新增 `scripts/package-portable.ps1`：构建 Release + Provider，输出 `dist\UnlockServer-<版本>-portable.zip` 便携包（内含 `使用说明.txt`）。
+- 蓝牙在场判定不再等同「广播新鲜度」：静默只在 BLE 30 秒 / 经典蓝牙 20 秒后才算离开，期间不会误锁屏；RSSI 新鲜窗口仍由「信号丢失超时」控制，用于显示与解锁。
+- 设备卡片新增「保持连接」（仅 BLE，默认关闭）：用 `GattSession.MaintainConnection` 维持 GATT 链路，断开即视为离开；手环同时只能连一个设备，开启后手机 App 可能断开。
+- 锁屏支持按 Enter 直接解锁：后台在锁屏且信号新鲜时写 8 秒有效的在场标记，凭据提供程序据此提交，省去等待倒计时或点击解锁文字。
+- 本机解锁的 IPC 文件增加属主校验：只接受 SYSTEM、Administrators 或当前登录用户写入的 `unlock.*` 请求，防止同机其他用户伪造解锁指令。
+- 安装本机解锁时收紧 `C:\ProgramData\UnlockServer` 权限：`Users` 只能新建文件，不能改写/改名/删除他人文件；`local.cred` 不再对其他用户可读。更新后需以管理员重新「启用本机解锁」一次才会生效，可用 `scripts/verify-ipc-acl.ps1` 检查。
 
-> 构建状态：未验证。本机缺少 .NET Framework 4.8 targeting pack、Visual Studio / Build Tools 和 `NETFX 4.8 Tools`，现有 `scripts/build-wpf.ps1` 尚未实际运行。
+> 构建状态：已验证（2026-12-03）。使用 VS Build Tools 2026（v143 14.44.35207）构建 Release + Provider 成功，生成 `dist\UnlockServer-2.4.1.0-portable.zip`；Provider 协议测试通过。
 
 用附近的蓝牙设备自动锁定 / 解锁 Windows 的小工具。
 
@@ -38,6 +44,8 @@ Issue 整理与处理说明见 [`docs/issues.md`](docs/issues.md)。
 2. 在「设备」页添加一台或多台蓝牙设备（手机、手表等）。默认任一设备靠近即可解锁；也可勾选「需要全部设备都在附近」。
 3. 在「规则」页打开自动锁定 / 自动解锁，保存。
 
+> 更新到包含权限收紧的版本后，需要以管理员重新点一次「启用本机解锁」，再重启 Windows 让 LogonUI 重新加载组件；否则旧的宽权限 ACL 仍然有效。
+
 ## 下载
 
 - GitHub：[Releases](https://github.com/zixing131/UnlockServer/releases)
@@ -45,12 +53,16 @@ Issue 整理与处理说明见 [`docs/issues.md`](docs/issues.md)。
 
 源码编译请打开 `UnlockServer.Wpf`（.NET Framework 4.8）。
 
+生成便携包：`powershell -ExecutionPolicy Bypass -File scripts\package-portable.ps1`
+
 ## 使用要点
 
 - 手表 / 手环请选 **BLE** 或 **全部**。搜不到时：断开与手机的蓝牙，打开可被发现或心率广播，或手动输入 MAC。
 - 信号阈值越接近 0 越强。想「更近才解锁」把阈值调大（例如 `-55`）。
-- **滞后**避免在阈值附近反复锁/解锁；**信号丢失超时**用于设备直接关机后锁屏。
+- **滞后**避免在阈值附近反复锁/解锁；**信号丢失超时**决定多久没广播就不再显示 RSSI、不能据此解锁（默认 8 秒）。判「离开」另按设备类型等更久（BLE 30 秒、经典 20 秒），所以手环短暂静默不会误锁屏。
 - **锁定 / 解锁延迟**是离开或进入后要持续多久才动作（解锁默认 3 秒）。
+- 手环连着手机时电脑扫不到广播，可在设备卡片勾选「保持连接」让电脑主动维持 GATT 链路；该开关会抢占手环连接，手机 App 会同时断开。
+- 锁屏时设备在附近，直接按 Enter 即可解锁。自动解锁开启时，倒计时开始的瞬间会合成一次鼠标上滑来露出锁屏磁贴；不想要这个动画就关掉「自动解锁」，改用 Enter 或「点击解锁」。
 - 「不干预人工锁定」时，开机后第一次系统锁屏仍允许自动解锁；之后 Win+L 不会自动开。
 
 常见限制：部分设备配对后不再广播，或连着手机时电脑扫不到，需要解除与手机的连接后再试。

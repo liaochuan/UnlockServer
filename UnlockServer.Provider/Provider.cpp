@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <dpapi.h>
 #include <credentialprovider.h>
 #include <ntsecapi.h>
@@ -50,6 +52,7 @@ static const std::wstring kCancelPath = SessionPath(L"cancel");
 static const std::wstring kNowPath = SessionPath(L"now");
 static const std::wstring kHintPath = SessionPath(L"hint");
 static const std::wstring kResultPath = SessionPath(L"result");
+static const std::wstring kPresencePath = SessionPath(L"presence");
 static const wchar_t kLogPath[] = L"C:\\ProgramData\\UnlockServer\\provider.log";
 
 enum FieldId { FID_TILE = 0, FID_TITLE = 1, FID_SUBTITLE = 2, FID_UNLOCK_NOW = 3, FID_CANCEL = 4, FID_COUNT = 5 };
@@ -106,8 +109,19 @@ static HBITMAP CreateTileBitmap()
 
 static void ProvLog(const char* msg)
 {
+    // provider.log 由 SYSTEM 创建，目录收紧后需显式给 Users 读，便于诊断脚本收集。
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa = {};
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;FR;;;AU)", SDDL_REVISION_1, &sd, nullptr))
+    {
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = sd;
+        sa.bInheritHandle = FALSE;
+    }
     HANDLE h = CreateFileW(kLogPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        sa.lpSecurityDescriptor ? &sa : nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (sd) LocalFree(sd);
     if (h == INVALID_HANDLE_VALUE) return;
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -138,6 +152,34 @@ static HANDLE CreatePulseEvent()
     SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE);
     SECURITY_ATTRIBUTES sa = { sizeof(sa), &sd, FALSE };
     return CreateEventW(&sa, FALSE, FALSE, kEventName);
+}
+
+// IPC 目录允许 BuiltinUsers 写入（多用户共享），因此必须校验文件属主：
+// 只接受 SYSTEM、Administrators 或本次要登录的账户，挡住同机其他用户伪造请求。
+static bool IsTrustedIpcOwner(const std::wstring& path, const wchar_t* expectedSid)
+{
+    HANDLE h = CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    bool trusted = false;
+    if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+            &owner, nullptr, nullptr, nullptr, &sd) == ERROR_SUCCESS && owner)
+    {
+        LPWSTR sidText = nullptr;
+        if (ConvertSidToStringSidW(owner, &sidText) && sidText)
+        {
+            trusted = _wcsicmp(sidText, L"S-1-5-18") == 0
+                || _wcsicmp(sidText, L"S-1-5-32-544") == 0
+                || (expectedSid && *expectedSid && _wcsicmp(sidText, expectedSid) == 0);
+            LocalFree(sidText);
+        }
+    }
+    if (sd) LocalFree(sd);
+    CloseHandle(h);
+    return trusted;
 }
 
 static bool ReadUtf8File(const wchar_t* path, char* buf, DWORD bufSize)
@@ -181,6 +223,20 @@ static unsigned long long NowDotNetTicks()
     now.HighPart = ft.dwHighDateTime;
     const unsigned long long epochDiff = 504911232000000000ULL;
     return now.QuadPart + epochDiff;
+}
+
+// 后台在锁屏期间写入的短时在场标记：允许锁屏上按 Enter 直接提交。
+// 只接受未来 10 秒内的到期时间；认证失败后 30 秒内忽略，避免连按 Enter 触发账户锁定。
+static volatile ULONGLONG g_presenceBlockedUntil = 0;
+static bool HasFreshPresence()
+{
+    if (g_presenceBlockedUntil && GetTickCount64() < g_presenceBlockedUntil) return false;
+    char raw[64] = {};
+    if (!ReadUtf8File(kPresencePath.c_str(), raw, sizeof(raw))) return false;
+    unsigned long long ticks = 0;
+    if (sscanf_s(raw, "%llu", &ticks) != 1 || ticks == 0) return false;
+    unsigned long long nowTicks = NowDotNetTicks();
+    return ticks > nowTicks && ticks - nowTicks <= 10ULL * 10000000ULL;
 }
 
 static bool GetWarnRemain(int* seconds)
@@ -293,6 +349,41 @@ static void PulseUnlock()
     CloseHandle(h);
 }
 
+// 会话用户 SID：Provider 写出的 now/cancel/hint/result 需要让该用户读取，
+// 目录收紧后这些文件默认只有 SYSTEM/Administrators 可访问。
+static wchar_t g_sessionSid[256] = {};
+
+// 以受限 DACL 创建文件：SYSTEM/Administrators 完全控制，可选再授予一个 SID 指定权限。
+// rights 为 SDDL 权限串（如 L"FRSD" = 泛读 + 删除）。
+static bool WriteTextFileSddl(const wchar_t* path, const char* text, const wchar_t* sid, const wchar_t* rights)
+{
+    std::wstring sddl = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)";
+    const wchar_t* aclSid = (sid && *sid) ? sid : L"AU";
+    if (rights && *rights)
+        sddl += std::wstring(L"(A;;") + rights + L";;;" + aclSid + L")";
+
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa = {};
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr))
+    {
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = sd;
+        sa.bInheritHandle = FALSE;
+    }
+
+    // 先删再建：避免复用攻击者预置的同名文件（属主/DACL 会保留下来）。
+    DeleteFileW(path);
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        sa.lpSecurityDescriptor ? &sa : nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (sd) LocalFree(sd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    DWORD size = (DWORD)strlen(text);
+    bool ok = WriteFile(h, text, size, &written, nullptr) && written == size;
+    CloseHandle(h);
+    return ok;
+}
+
 static bool WriteTextFile(const wchar_t* path, const char* text)
 {
     HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -310,7 +401,7 @@ static void WriteResult(unsigned long long token, const char* status)
     if (!token) return;
     char text[64] = {};
     sprintf_s(text, "%llu|%s", token, status);
-    WriteTextFile(kResultPath.c_str(), text);
+    WriteTextFileSddl(kResultPath.c_str(), text, g_sessionSid, L"FR");
     PulseUnlock();
 }
 
@@ -343,10 +434,10 @@ static bool WriteNowFile()
     if (CurrentSessionId() != WTSGetActiveConsoleSessionId()) return false;
     char line[32] = {};
     sprintf_s(line, "%llu", NowDotNetTicks());
-    WriteTextFile(kHintPath.c_str(), "waiting");
-    if (!WriteTextFile(kNowPath.c_str(), line))
+    WriteTextFileSddl(kHintPath.c_str(), "waiting", g_sessionSid, L"FRSD");
+    if (!WriteTextFileSddl(kNowPath.c_str(), line, g_sessionSid, L"FRSD"))
     {
-        WriteTextFile(kHintPath.c_str(), "fail");
+        WriteTextFileSddl(kHintPath.c_str(), "fail", g_sessionSid, L"FRSD");
         return false;
     }
     PulseUnlock();
@@ -355,14 +446,9 @@ static bool WriteNowFile()
 
 static void WriteCancelFile()
 {
-    HANDLE h = CreateFileW(kCancelPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
     char line[32] = {};
-    int n = sprintf_s(line, "%llu", NowDotNetTicks());
-    DWORD w = 0;
-    if (n > 0) WriteFile(h, line, (DWORD)n, &w, nullptr);
-    CloseHandle(h);
+    sprintf_s(line, "%llu", NowDotNetTicks());
+    WriteTextFileSddl(kCancelPath.c_str(), line, g_sessionSid, L"FRSD");
     DeleteFileW(kWarnPath.c_str());
 }
 
@@ -503,7 +589,7 @@ static HRESULT RetrieveNegotiateAuthPackage(ULONG* pul)
 class UnlockCredential : public ICredentialProviderCredential2
 {
 public:
-    UnlockCredential() : _ref(1), _cpus(CPUS_INVALID), _events(nullptr), _requestToken(0)
+    UnlockCredential() : _ref(1), _cpus(CPUS_INVALID), _events(nullptr), _requestToken(0), _manualSubmit(false)
     {
         _sid[0] = 0;
         InterlockedIncrement(&g_dllRef);
@@ -522,7 +608,8 @@ public:
 
     void SetSid(const wchar_t* sid)
     {
-        StringCchCopyW(_sid, 128, sid ? sid : L"");
+        StringCchCopyW(_sid, ARRAYSIZE(_sid), sid ? sid : L"");
+        StringCchCopyW(g_sessionSid, ARRAYSIZE(g_sessionSid), sid ? sid : L"");
     }
 
     void RefreshWarnUi()
@@ -539,9 +626,12 @@ public:
         const wchar_t* hint = HintText();
         if (hint)
             _events->SetFieldString(this, FID_SUBTITLE, hint);
+        else if (warn)
+            _events->SetFieldString(this, FID_SUBTITLE, L"点下面「取消本次解锁」可停止");
+        else if (HasFreshPresence())
+            _events->SetFieldString(this, FID_SUBTITLE, L"设备在附近，按 Enter 解锁");
         else
-            _events->SetFieldString(this, FID_SUBTITLE,
-                warn ? L"点下面「取消本次解锁」可停止" : L"点「点击解锁」，设备在旁边即可解开");
+            _events->SetFieldString(this, FID_SUBTITLE, L"点「点击解锁」，设备在旁边即可解开");
     }
 
     IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv)
@@ -616,8 +706,12 @@ public:
             const wchar_t* hint = HintText();
             if (hint)
                 text = hint;
+            else if (warn)
+                text = L"点下面「取消本次解锁」可停止";
+            else if (HasFreshPresence())
+                text = L"设备在附近，按 Enter 解锁";
             else
-                text = warn ? L"点下面「取消本次解锁」可停止" : L"点「点击解锁」，设备在旁边即可解开";
+                text = L"点「点击解锁」，设备在旁边即可解开";
         }
         else if (fid == FID_UNLOCK_NOW)
         {
@@ -678,13 +772,26 @@ public:
         *pcpsiOptionalStatusIcon = CPSI_NONE;
         ZeroMemory(pcpcs, sizeof(*pcpcs));
 
-        // 没有后台验证过蓝牙的新鲜请求时，即使选中磁贴也不能提交凭据。
+        // 自动解锁走 unlock.req；锁屏上按 Enter 由后台写的短时在场标记放行。
         unsigned long long token = 0;
-        if (!IsUnlockRequested(&token)) return S_OK;
+        bool requested = IsUnlockRequested(&token);
+        _manualSubmit = !requested;
+        if (!requested)
+        {
+            if (!HasFreshPresence()) return S_OK;
+            // 与「点击解锁」一致：远程锁屏不能借本机蓝牙登录。
+            if (CurrentSessionId() != WTSGetActiveConsoleSessionId())
+            {
+                ProvLog("presence submit rejected: not console session");
+                return S_OK;
+            }
+            token = NowDotNetTicks();
+            ProvLog("GetSerialization: manual submit with fresh presence");
+        }
         _requestToken = token;
 
-        wchar_t domain[256] = {}, user[256] = {}, pass[256] = {}, fileSid[128] = {};
-        if (!DpapiUnprotectFile(kCredPath, domain, user, pass, fileSid, 256))
+        wchar_t domain[256] = {}, user[256] = {}, pass[256] = {}, fileSid[256] = {};
+        if (!DpapiUnprotectFile(kCredPath, domain, user, pass, fileSid, ARRAYSIZE(fileSid)))
         {
             WriteResult(token, "fail");
             DeleteFileW(kReqPath.c_str());
@@ -694,7 +801,22 @@ public:
             return S_OK;
         }
         if (!_sid[0] && fileSid[0])
-            StringCchCopyW(_sid, 128, fileSid);
+            StringCchCopyW(_sid, ARRAYSIZE(_sid), fileSid);
+
+        // 只接受 SYSTEM、Administrators 或本次登录账户写入的请求，防止同机其他用户伪造。
+        const wchar_t* expectedSid = fileSid[0] ? fileSid : (_sid[0] ? _sid : nullptr);
+        if (!IsTrustedIpcOwner(requested ? kReqPath : kPresencePath, expectedSid))
+        {
+            ProvLog("GetSerialization: rejected untrusted IPC owner");
+            if (requested) WriteResult(token, "fail");
+            DeleteFileW(kReqPath.c_str());
+            // 自愈：删掉伪造的在场标记，避免它一直挡住 Enter 解锁。
+            DeleteFileW(kPresencePath.c_str());
+            _requestToken = 0;
+            SHStrDupW(L"解锁请求来源不可信，已拒绝。", ppszOptionalStatusText);
+            *pcpsiOptionalStatusIcon = CPSI_ERROR;
+            return S_OK;
+        }
 
         BYTE* rgb = nullptr;
         DWORD cb = 0;
@@ -738,10 +860,23 @@ public:
         _requestToken = 0;
         if (status != 0)
         {
-            WriteTextFile(kHintPath.c_str(), "fail");
-            SHStrDupW(L"Windows 拒绝登录，请检查保存的账号密码。", ppsz);
+            WriteTextFileSddl(kHintPath.c_str(), "fail", g_sessionSid, L"FRSD");
+        // 连续人工提交失败会触发账户锁定策略：30 秒内忽略在场标记并撤掉它。
+            if (_manualSubmit)
+            {
+                g_presenceBlockedUntil = GetTickCount64() + 30000;
+                DeleteFileW(kPresencePath.c_str());
+            }
+
+            const wchar_t* message = L"Windows 拒绝登录：密码错误，或该账户只允许 Windows Hello 登录。";
+            if (status == (NTSTATUS)0xC0000234) message = L"账户已被锁定，请稍后再试。";
+            else if (status == (NTSTATUS)0xC0000071) message = L"密码已过期，请先在 Windows 中更新密码。";
+            SHStrDupW(message, ppsz);
+
+            char detail[96] = {};
+            sprintf_s(detail, "ReportResult: logon failed 0x%08X", (unsigned)status);
+            ProvLog(detail);
             *icon = CPSI_ERROR;
-            ProvLog("ReportResult: logon failed");
         }
         else
             ProvLog("ReportResult: logon succeeded");
@@ -762,15 +897,17 @@ private:
     LONG _ref;
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus;
     ICredentialProviderCredentialEvents* _events;
-    wchar_t _sid[128];
+    wchar_t _sid[256];
     unsigned long long _requestToken;
+    bool _manualSubmit;
 };
 
 class UnlockProvider : public ICredentialProvider, public ICredentialProviderSetUserArray
 {
 public:
     UnlockProvider() : _ref(1), _cpus(CPUS_INVALID), _events(nullptr), _upAdvise(0),
-        _cred(nullptr), _stop(nullptr), _thread(nullptr), _warnActive(false), _lastRemain(-1), _hintCode(0)
+        _cred(nullptr), _stop(nullptr), _thread(nullptr), _warnActive(false), _lastRemain(-1), _hintCode(0),
+        _presenceActive(false)
     {
         _userSid[0] = 0;
         InterlockedIncrement(&g_dllRef);
@@ -901,7 +1038,8 @@ public:
             LPWSTR sid = nullptr;
             if (SUCCEEDED(user->GetSid(&sid)) && sid)
             {
-                StringCchCopyW(_userSid, 128, sid);
+                StringCchCopyW(_userSid, ARRAYSIZE(_userSid), sid);
+                StringCchCopyW(g_sessionSid, ARRAYSIZE(g_sessionSid), sid);
                 CoTaskMemFree(sid);
                 ProvLog("SetUserArray got SID");
             }
@@ -944,7 +1082,9 @@ private:
 
             int remain = 0;
             bool warn = GetWarnRemain(&remain);
-            bool unlockReq = IsUnlockRequested();
+            // 未校验属主的 req 不触发合成鼠标/键盘注入，避免被伪造文件用来干扰锁屏。
+            bool unlockReq = IsUnlockRequested()
+                && IsTrustedIpcOwner(kReqPath, self->_userSid[0] ? self->_userSid : nullptr);
 
             if (warn && !self->_warnActive)
             {
@@ -969,13 +1109,20 @@ private:
                     self->_cred->RefreshWarnUi();
             }
 
+            bool presence = HasFreshPresence();
+            if (presence != self->_presenceActive)
+            {
+                self->_presenceActive = presence;
+                if (self->_cred) self->_cred->RefreshWarnUi();
+            }
+
             int hintCode = HintCode();
             if (hintCode == 3)
             {
                 if (!waitingSince) waitingSince = GetTickCount64();
                 if (GetTickCount64() - waitingSince >= 25000)
                 {
-                    WriteTextFile(kHintPath.c_str(), "timeout");
+                    WriteTextFileSddl(kHintPath.c_str(), "timeout", g_sessionSid, L"FRSD");
                     hintCode = 4;
                 }
             }
@@ -1010,6 +1157,7 @@ private:
     bool _warnActive;
     int _lastRemain;
     int _hintCode;
+    bool _presenceActive;
 };
 
 class ClassFactory : public IClassFactory

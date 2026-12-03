@@ -14,6 +14,7 @@ namespace UnlockServer.Models
         private short _rssi = -100;
         private bool _isInRange;
         private string _statusText = "等待中";
+        private bool _maintainConnection;
 
         [DataMember]
         public string Name
@@ -49,6 +50,16 @@ namespace UnlockServer.Models
         {
             get => _enabled;
             set => SetProperty(ref _enabled, value);
+        }
+
+        /// <summary>
+        /// 保持 GATT 连接（仅 BLE）。开启后断开即视为离开，但会与手机 App 争用同一连接。
+        /// </summary>
+        [DataMember]
+        public bool MaintainConnection
+        {
+            get => _maintainConnection;
+            set => SetProperty(ref _maintainConnection, value);
         }
 
         public short Rssi

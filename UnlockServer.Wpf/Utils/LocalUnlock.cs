@@ -33,6 +33,80 @@ namespace UnlockServer
         public static string HintPath => Channel(WanClient.CurrentSessionId).PathFor("hint");
         private static SessionUnlockChannel Channel(uint sessionId) => new SessionUnlockChannel(DataDir, sessionId);
 
+        /// <summary>
+        /// 锁屏会话的「设备在场」短时标记；provider 按 Enter 时据此直接提交。
+        /// 只写当前会话：跨会话（如 RDP 后台进程）不能替别的锁屏授权。
+        /// </summary>
+        public static string PresencePath
+        {
+            get
+            {
+                var session = WanClient.CurrentSessionId;
+                return session == uint.MaxValue ? null : Channel(session).PathFor("presence");
+            }
+        }
+
+        private static int _lastPresenceTick = int.MinValue;
+
+        /// <summary>
+        /// 锁屏且设备就在旁边时写一个 8 秒有效的标记（每 2 秒续期）。
+        /// 只用于「按 Enter 解锁」这条人工路径，自动解锁仍走 unlock.req。
+        /// </summary>
+        public static void UpdatePresence(bool authorized, bool present)
+        {
+            if (!authorized || !present)
+            {
+                ClearPresence();
+                return;
+            }
+
+            // TickCount 是 int 且 x86 下也不会撕裂；差值处理回绕。
+            var now = Environment.TickCount;
+            if (unchecked(now - _lastPresenceTick) < 2000) return;
+
+            try
+            {
+                var path = PresencePath;
+                if (string.IsNullOrEmpty(path)) return;
+                Directory.CreateDirectory(DataDir);
+                WriteAtomic(path, DateTime.UtcNow.AddSeconds(8).Ticks.ToString());
+                _lastPresenceTick = now;
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine($"写入在场标记失败: {ex.Message}");
+            }
+        }
+
+        public static void ClearPresence()
+        {
+            _lastPresenceTick = int.MinValue;
+            try
+            {
+                var path = PresencePath;
+                if (string.IsNullOrEmpty(path)) return;
+                var temp = path + ".tmp";
+                if (File.Exists(temp)) File.Delete(temp);
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch { }
+        }
+
+        /// <summary>provider 可能随时读到该文件，先写临时文件再原子替换，避免读到半截。</summary>
+        private static void WriteAtomic(string path, string text)
+        {
+            var temp = path + ".tmp";
+            File.WriteAllText(temp, text, Encoding.ASCII);
+            if (File.Exists(path))
+            {
+                try { File.Replace(temp, path, null); }
+                catch (IOException) { File.WriteAllText(path, text, Encoding.ASCII); File.Delete(temp); }
+            }
+            else
+            {
+                File.Move(temp, path);
+            }
+        }
         public static string ProviderDllName = "UnlockServer.Provider.dll";
 
         public static bool IsAdministrator()
@@ -352,7 +426,7 @@ namespace UnlockServer
                         var kind = parts[parts.Length - 1];
                         uint session;
                         if ((parts.Length == 2 || (parts.Length == 3 && uint.TryParse(parts[1], out session))) &&
-                            (kind == "req" || kind == "result" || kind == "now" || kind == "warn" || kind == "cancel" || kind == "hint"))
+                            (kind == "req" || kind == "result" || kind == "now" || kind == "warn" || kind == "cancel" || kind == "hint" || kind == "presence"))
                             TryDeleteFile(file);
                     }
                 }
@@ -425,7 +499,7 @@ namespace UnlockServer
                 }
 
                 Directory.CreateDirectory(DataDir);
-                GrantUsersModify(DataDir);
+                HardenDataDirectory(DataDir);
 
                 var dest = GetSecureDllPath();
                 Directory.CreateDirectory(Path.GetDirectoryName(dest));
@@ -463,23 +537,63 @@ namespace UnlockServer
             return candidates[0];
         }
 
-        private static void GrantUsersModify(string path)
+        // Users 只能在本目录创建文件：不能删除或改写他人文件，
+        // 新文件按创建者默认 DACL（属主 + SYSTEM + Administrators）落盘。
+        private const FileSystemRights CreateOnlyRights =
+            FileSystemRights.CreateFiles | FileSystemRights.CreateDirectories |
+            FileSystemRights.Traverse | FileSystemRights.ReadAttributes | FileSystemRights.Synchronize;
+
+        private static readonly SecurityIdentifier SystemSid =
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+        private static readonly SecurityIdentifier AdminsSid =
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        private static readonly SecurityIdentifier UsersSid =
+            new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+
+        /// <summary>
+        /// 收紧 IPC 目录：原来 Users 有 Modify（可删除/改名/改写他人文件），
+        /// 同机其他用户可借此伪造 unlock.req 或替换结果文件。
+        /// </summary>
+        private static void HardenDataDirectory(string path)
         {
             var dir = new DirectoryInfo(path);
-            var acl = dir.GetAccessControl();
-            acl.AddAccessRule(new FileSystemAccessRule(
-                new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
-                FileSystemRights.Modify,
+            var security = new DirectorySecurity();
+            security.SetAccessRuleProtection(true, false);
+            security.AddAccessRule(new FileSystemAccessRule(SystemSid, FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                PropagationFlags.None,
-                AccessControlType.Allow));
-            acl.AddAccessRule(new FileSystemAccessRule(
-                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-                FileSystemRights.FullControl,
+                PropagationFlags.None, AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(AdminsSid, FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                PropagationFlags.None,
-                AccessControlType.Allow));
-            dir.SetAccessControl(acl);
+                PropagationFlags.None, AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(UsersSid, CreateOnlyRights,
+                InheritanceFlags.None, PropagationFlags.None, AccessControlType.Allow));
+            dir.SetAccessControl(security);
+
+            foreach (var file in Directory.GetFiles(path))
+            {
+                try { ProtectIpcFile(file); }
+                catch (Exception ex) { LogHelper.WriteLine($"收紧文件权限失败 {file}: {ex.Message}"); }
+            }
+        }
+
+        /// <summary>已有文件改为「属主 + SYSTEM + Administrators」；provider.log 额外给 Users 读，便于诊断。</summary>
+        private static void ProtectIpcFile(string path)
+        {
+            var info = new FileInfo(path);
+            var owner = info.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+            var security = new FileSecurity();
+            security.SetAccessRuleProtection(true, false);
+            security.AddAccessRule(new FileSystemAccessRule(SystemSid,
+                FileSystemRights.FullControl, AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(AdminsSid,
+                FileSystemRights.FullControl, AccessControlType.Allow));
+            if (owner != null && !owner.Equals(SystemSid) && !owner.Equals(AdminsSid))
+                security.AddAccessRule(new FileSystemAccessRule(owner,
+                    FileSystemRights.FullControl, AccessControlType.Allow));
+            if (string.Equals(Path.GetFileName(path), "provider.log", StringComparison.OrdinalIgnoreCase))
+                security.AddAccessRule(new FileSystemAccessRule(UsersSid,
+                    FileSystemRights.Read, AccessControlType.Allow));
+            info.SetAccessControl(security);
         }
 
         private static string GetSecureDllPath()

@@ -2,6 +2,7 @@ bin
 obj
 .vs
 packages
+dist
 UnlockServer.Provider/Debug/
 UnlockServer.Provider/Release/
 .DS_Store

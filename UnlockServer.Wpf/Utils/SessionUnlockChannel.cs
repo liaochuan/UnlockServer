@@ -2,6 +2,8 @@ using System;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 
@@ -24,12 +26,45 @@ namespace UnlockServer
         public string PathFor(string kind) => Path.Combine(_directory,
             "unlock." + _sessionId.ToString(CultureInfo.InvariantCulture) + "." + kind);
 
+        /// <summary>
+        /// IPC 目录对 BuiltinUsers 可写（多用户共享），只接受 SYSTEM、Administrators 或当前用户写出的文件，
+        /// 防止同机其他用户伪造「点击解锁」或「认证成功」。
+        /// </summary>
+        private static bool IsTrustedWriter(string path)
+        {
+            try
+            {
+                var owner = new FileInfo(path).GetAccessControl()
+                    .GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+                if (owner == null) return false;
+                if (owner.IsWellKnown(WellKnownSidType.LocalSystemSid)) return true;
+                if (owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)) return true;
+                using (var current = WindowsIdentity.GetCurrent())
+                    return current != null && owner.Equals(current.User);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void TryDelete(string path)
+        {
+            try { File.Delete(path); } catch { }
+        }
+
         public bool ConsumeClick(DateTime now)
         {
             try
             {
                 var path = PathFor("now");
                 if (!File.Exists(path)) return false;
+                if (!IsTrustedWriter(path))
+                {
+                    // 自愈：删掉伪造文件，避免它一直挡住正常点击。
+                    TryDelete(path);
+                    return false;
+                }
                 var raw = File.ReadAllText(path).Trim();
                 File.Delete(path);
                 if (!long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var ticks)) return false;
@@ -62,6 +97,12 @@ namespace UnlockServer
                     pulse();
                     delay(400);
                     string reply;
+                    if (!File.Exists(result)) continue;
+                    if (!IsTrustedWriter(result))
+                    {
+                        TryDelete(result);
+                        continue;
+                    }
                     try { reply = File.ReadAllText(result).Trim(); }
                     catch (IOException) { continue; }
                     if (reply == token + "|ok") return true;
