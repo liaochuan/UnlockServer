@@ -46,7 +46,8 @@ namespace UnlockServer
             }
         }
 
-        private static int _lastPresenceTick = int.MinValue;
+        private static long _lastPresenceTick = long.MinValue;
+        private static bool _presenceLogged;
 
         /// <summary>
         /// 锁屏且设备就在旁边时写一个 8 秒有效的标记（每 2 秒续期）。
@@ -60,9 +61,9 @@ namespace UnlockServer
                 return;
             }
 
-            // TickCount 是 int 且 x86 下也不会撕裂；差值处理回绕。
-            var now = Environment.TickCount;
-            if (unchecked(now - _lastPresenceTick) < 2000) return;
+            // TickCount 是 int，统一转 long 后用 PresenceThrottle 判断，避免首次调用溢出。
+            var now = (long)Environment.TickCount;
+            if (!PresenceThrottle.Due(now, _lastPresenceTick)) return;
 
             try
             {
@@ -71,6 +72,11 @@ namespace UnlockServer
                 Directory.CreateDirectory(DataDir);
                 WriteAtomic(path, DateTime.UtcNow.AddSeconds(8).Ticks.ToString());
                 _lastPresenceTick = now;
+                if (!_presenceLogged)
+                {
+                    _presenceLogged = true;
+                    LogHelper.WriteLine("已写入锁屏在场标记，可按 Enter 解锁");
+                }
             }
             catch (Exception ex)
             {
@@ -80,7 +86,8 @@ namespace UnlockServer
 
         public static void ClearPresence()
         {
-            _lastPresenceTick = int.MinValue;
+            _lastPresenceTick = long.MinValue;
+            _presenceLogged = false;
             try
             {
                 var path = PresencePath;

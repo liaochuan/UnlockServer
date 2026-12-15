@@ -437,6 +437,13 @@ class Program
             Tick(manager);
             Assert(!LocalUnlock.PresencePresent, "presence marker must clear when unlocked");
         });
+        Test("presence renewal is throttled but never stalls on the first call", () =>
+        {
+            Assert(PresenceThrottle.Due(12345, long.MinValue), "first call must renew");
+            Assert(!PresenceThrottle.Due(1000, 0), "renewal inside 2s must be skipped");
+            Assert(PresenceThrottle.Due(2000, 0), "renewal after 2s must pass");
+            Assert(PresenceThrottle.Due(5, int.MaxValue - 10), "tick count wrap must not stall renewal");
+        });
         Console.WriteLine("All regression scenarios passed (OS/Bluetooth side effects simulated).");
     }
 }

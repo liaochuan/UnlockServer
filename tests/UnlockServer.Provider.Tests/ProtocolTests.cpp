@@ -186,6 +186,71 @@ int wmain(int argc, wchar_t** argv)
         Check(!HasFreshPresence(), "far-future presence rejected");
         DeleteFileW(kPresencePath.c_str());
 
+        // 在场标记只放行人工提交，不触发 SetSelected 自动登录。
+        sprintf_s(presence, "%llu", NowDotNetTicks() + 8ULL * 10000000ULL);
+        Check(WriteTextFile(kPresencePath.c_str(), presence), "write presence for manual-only check");
+        BOOL autoLogon = TRUE;
+        cred->SetSelected(&autoLogon);
+        Check(autoLogon == FALSE, "fresh presence keeps the tile manual");
+        DeleteFileW(kPresencePath.c_str());
+        autoLogon = FALSE;
+        cred->SetSelected(&autoLogon);
+        Check(autoLogon == FALSE, "no presence keeps the tile manual");
+        token = NowDotNetTicks(); Request(token);
+        autoLogon = FALSE;
+        cred->SetSelected(&autoLogon);
+        Check(autoLogon == TRUE, "explicit unlock request still auto-submits");
+        DeleteFileW(kReqPath.c_str());
+
+        DWORD adjacent = 0xFFFFFFFF;
+        Check(cred->GetSubmitButtonValue(FID_SUBMIT, &adjacent) == S_OK && adjacent == FID_SUBMIT,
+            "standalone submit button is adjacent to itself");
+        Check(cred->GetSubmitButtonValue(FID_TITLE, &adjacent) == E_NOTIMPL,
+            "non-submit fields are not submit buttons");
+        LPWSTR submitText = nullptr;
+        Check(cred->GetStringValue(FID_SUBMIT, &submitText) == S_OK &&
+            submitText && wcscmp(submitText, L"解锁") == 0,
+            "submit button exposes its label text");
+        if (submitText) CoTaskMemFree(submitText);
+
+        auto* provider = new UnlockProvider();
+        provider->SetUsageScenario(CPUS_UNLOCK_WORKSTATION, 0);
+        DWORD fieldCount = 0;
+        Check(provider->GetFieldDescriptorCount(&fieldCount) == S_OK && fieldCount == FID_COUNT,
+            "field count includes the provider label and submit button");
+        CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR* submitDesc = nullptr;
+        Check(provider->GetFieldDescriptorAt(FID_SUBMIT, &submitDesc) == S_OK &&
+            submitDesc && submitDesc->cpft == CPFT_SUBMIT_BUTTON &&
+            IsEqualGUID(submitDesc->guidFieldType, CPFG_STANDALONE_SUBMIT_BUTTON),
+            "submit field is a standalone submit button");
+        if (submitDesc)
+        {
+            if (submitDesc->pszLabel) CoTaskMemFree(submitDesc->pszLabel);
+            CoTaskMemFree(submitDesc);
+        }
+        CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR* labelDesc = nullptr;
+        Check(provider->GetFieldDescriptorAt(FID_PROVIDER_LABEL, &labelDesc) == S_OK &&
+            labelDesc && labelDesc->cpft == CPFT_SMALL_TEXT &&
+            IsEqualGUID(labelDesc->guidFieldType, CPFG_CREDENTIAL_PROVIDER_LABEL),
+            "provider label field keeps the label extension");
+        if (labelDesc)
+        {
+            if (labelDesc->pszLabel) CoTaskMemFree(labelDesc->pszLabel);
+            CoTaskMemFree(labelDesc);
+        }
+        CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR* titleDesc = nullptr;
+        GUID emptyGuid = {};
+        Check(provider->GetFieldDescriptorAt(FID_TITLE, &titleDesc) == S_OK &&
+            titleDesc && titleDesc->cpft == CPFT_LARGE_TEXT &&
+            IsEqualGUID(titleDesc->guidFieldType, emptyGuid),
+            "visible title is not the provider label field");
+        if (titleDesc)
+        {
+            if (titleDesc->pszLabel) CoTaskMemFree(titleDesc->pszLabel);
+            CoTaskMemFree(titleDesc);
+        }
+        provider->Release();
+
         cred->Release();
         printf("Provider protocol tests passed without calling Windows logon.\n");
         return 0;

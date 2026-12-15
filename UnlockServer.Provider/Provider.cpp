@@ -55,7 +55,7 @@ static const std::wstring kResultPath = SessionPath(L"result");
 static const std::wstring kPresencePath = SessionPath(L"presence");
 static const wchar_t kLogPath[] = L"C:\\ProgramData\\UnlockServer\\provider.log";
 
-enum FieldId { FID_TILE = 0, FID_TITLE = 1, FID_SUBTITLE = 2, FID_UNLOCK_NOW = 3, FID_CANCEL = 4, FID_COUNT = 5 };
+enum FieldId { FID_TILE = 0, FID_PROVIDER_LABEL = 1, FID_TITLE = 2, FID_SUBTITLE = 3, FID_UNLOCK_NOW = 4, FID_CANCEL = 5, FID_SUBMIT = 6, FID_COUNT = 7 };
 
 static HBITMAP CreateTileBitmap()
 {
@@ -305,6 +305,14 @@ static BOOL CALLBACK EnumLockWnd(HWND hwnd, LPARAM lp)
     PostMessageW(hwnd, WM_KEYDOWN, VK_SPACE, 0);
     PostMessageW(hwnd, WM_KEYUP, VK_SPACE, 0);
     return TRUE;
+}
+
+// 用户刚有输入（按键/点击）时，锁屏通常已经自己划开，合成拖拽只会制造多余的鼠标动画。
+static bool UserRecentlyActive(DWORD withinMs = 2500)
+{
+    LASTINPUTINFO li = { sizeof(LASTINPUTINFO) };
+    if (!GetLastInputInfo(&li)) return false;
+    return GetTickCount() - li.dwTime < withinMs;
 }
 
 static void DismissLockWallpaper()
@@ -668,6 +676,8 @@ public:
     }
     IFACEMETHODIMP SetSelected(BOOL* autoLogon)
     {
+        // 在场标记只放行人工按 Enter/点击提交；这里不再因在场返回 TRUE，
+        // 否则 Windows 会显示单「登录」按钮的自动登录界面，或吞掉磁贴上的 Enter。
         *autoLogon = IsUnlockRequested() ? TRUE : FALSE;
         return S_OK;
     }
@@ -675,12 +685,10 @@ public:
     IFACEMETHODIMP GetFieldState(DWORD fid, CREDENTIAL_PROVIDER_FIELD_STATE* pfs, CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE* pfis)
     {
         *pfis = CPFIS_NONE;
-        int remain = 0;
-        bool warn = GetWarnRemain(&remain);
-        if (fid == FID_TILE || fid == FID_TITLE)
+        if (fid == FID_PROVIDER_LABEL)
+            *pfs = CPFS_HIDDEN;
+        else if (fid == FID_TILE || fid == FID_TITLE)
             *pfs = CPFS_DISPLAY_IN_BOTH;
-        else if (fid == FID_CANCEL || fid == FID_UNLOCK_NOW)
-            *pfs = CPFS_DISPLAY_IN_SELECTED_TILE;
         else
             *pfs = CPFS_DISPLAY_IN_SELECTED_TILE;
         return S_OK;
@@ -691,7 +699,11 @@ public:
         bool warn = GetWarnRemain(&remain);
         wchar_t buf[96] = {};
         const wchar_t* text = L"";
-        if (fid == FID_TITLE)
+        if (fid == FID_PROVIDER_LABEL)
+        {
+            text = L"蓝牙解锁";
+        }
+        else if (fid == FID_TITLE)
         {
             if (warn)
             {
@@ -721,6 +733,10 @@ public:
         {
             text = L"取消本次解锁";
         }
+        else if (fid == FID_SUBMIT)
+        {
+            text = L"解锁";
+        }
         return SHStrDupW(text, ppsz);
     }
     IFACEMETHODIMP GetBitmapValue(DWORD fid, HBITMAP* phbmp)
@@ -732,7 +748,13 @@ public:
         return *phbmp ? S_OK : E_OUTOFMEMORY;
     }
     IFACEMETHODIMP GetCheckboxValue(DWORD, BOOL*, LPWSTR*) { return E_NOTIMPL; }
-    IFACEMETHODIMP GetSubmitButtonValue(DWORD, DWORD*) { return E_NOTIMPL; }
+    IFACEMETHODIMP GetSubmitButtonValue(DWORD dwFieldID, DWORD* pdwAdjacentTo)
+    {
+        // 独立提交按钮：相邻字段返回自身 ID，锁屏按 Enter/点击磁贴按钮都能触发提交。
+        if (dwFieldID != FID_SUBMIT || !pdwAdjacentTo) return E_NOTIMPL;
+        *pdwAdjacentTo = FID_SUBMIT;
+        return S_OK;
+    }
     IFACEMETHODIMP GetComboBoxValueCount(DWORD, DWORD*, DWORD*) { return E_NOTIMPL; }
     IFACEMETHODIMP GetComboBoxValueAt(DWORD, DWORD, LPWSTR*) { return E_NOTIMPL; }
     IFACEMETHODIMP SetStringValue(DWORD, LPCWSTR) { return E_NOTIMPL; }
@@ -778,7 +800,11 @@ public:
         _manualSubmit = !requested;
         if (!requested)
         {
-            if (!HasFreshPresence()) return S_OK;
+            if (!HasFreshPresence())
+            {
+                ProvLog("GetSerialization: no request and no fresh presence");
+                return S_OK;
+            }
             // 与「点击解锁」一致：远程锁屏不能借本机蓝牙登录。
             if (CurrentSessionId() != WTSGetActiveConsoleSessionId())
             {
@@ -986,10 +1012,15 @@ public:
             fd->guidFieldType = CPFG_CREDENTIAL_PROVIDER_LOGO;
             SHStrDupW(L"Image", &fd->pszLabel);
         }
+        else if (i == FID_PROVIDER_LABEL)
+        {
+            fd->cpft = CPFT_SMALL_TEXT;
+            fd->guidFieldType = CPFG_CREDENTIAL_PROVIDER_LABEL;
+            SHStrDupW(L"蓝牙解锁", &fd->pszLabel);
+        }
         else if (i == FID_TITLE)
         {
             fd->cpft = CPFT_LARGE_TEXT;
-            fd->guidFieldType = CPFG_CREDENTIAL_PROVIDER_LABEL;
             SHStrDupW(L"蓝牙解锁", &fd->pszLabel);
         }
         else if (i == FID_UNLOCK_NOW)
@@ -1001,6 +1032,12 @@ public:
         {
             fd->cpft = CPFT_COMMAND_LINK;
             SHStrDupW(L"取消本次解锁", &fd->pszLabel);
+        }
+        else if (i == FID_SUBMIT)
+        {
+            fd->cpft = CPFT_SUBMIT_BUTTON;
+            fd->guidFieldType = CPFG_STANDALONE_SUBMIT_BUTTON;
+            SHStrDupW(L"解锁", &fd->pszLabel);
         }
         else
         {
@@ -1093,8 +1130,8 @@ private:
                     self->_events->CredentialsChanged(self->_upAdvise);
                 if (self->_cred)
                     self->_cred->RefreshWarnUi();
-                // 只滑一次，把锁屏壁纸划开，倒计时磁贴才能看见。
-                DismissLockWallpaper();
+                // 只滑一次，把锁屏壁纸划开，倒计时磁贴才能看见；用户刚有输入时不需要。
+                if (!UserRecentlyActive()) DismissLockWallpaper();
                 ProvLog("pending unlock, show countdown");
             }
             else if (warn)
@@ -1137,7 +1174,7 @@ private:
 
             if (unlockReq && self->_events)
             {
-                DismissLockWallpaper();
+                if (!UserRecentlyActive()) DismissLockWallpaper();
                 ProvLog("CredentialsChanged");
                 self->_events->CredentialsChanged(self->_upAdvise);
             }
