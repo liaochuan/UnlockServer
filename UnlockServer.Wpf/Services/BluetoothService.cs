@@ -12,6 +12,7 @@ using Windows.Devices.Bluetooth.Advertisement;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
 using Windows.Devices.Enumeration;
 using Windows.Foundation.Metadata;
+using Windows.Security.Cryptography;
 using InTheHand.Net.Sockets;
 
 namespace UnlockServer.Services
@@ -583,6 +584,14 @@ namespace UnlockServer.Services
             if (string.IsNullOrEmpty(address)) return;
 
             var name = args.Advertisement?.LocalName;
+            // Android 标准 BLE 广播使用会轮换的随机地址，无法直接绑定真实 MAC。
+            // UnlockPhone 在 Manufacturer Data 中携带稳定虚拟地址，这里整体替换为虚拟地址，
+            // 使其与现有按地址匹配的在场判定、RSSI 刷新和绑定配置兼容。
+            if (TryGetUnlockPhoneAdvertisement(args.Advertisement, out var virtualAddress, out var virtualName))
+            {
+                address = virtualAddress;
+                name = virtualName;
+            }
             var observedAt = args.Timestamp.LocalDateTime;
             lock (_scanLock)
             {
@@ -596,6 +605,42 @@ namespace UnlockServer.Services
                 }
                 Upsert(address, name, args.RawSignalStrengthInDBm, "BLE", false, observedAt);
             }
+        }
+
+        /// <summary>
+        /// 从广播的 Manufacturer Data 中查找 UnlockPhone 载荷。
+        /// 任一条目匹配失败都继续尝试后续条目；全部失败时清空输出。
+        /// </summary>
+        private static bool TryGetUnlockPhoneAdvertisement(
+            BluetoothLEAdvertisement advertisement, out string address, out string name)
+        {
+            address = null;
+            name = null;
+            var items = advertisement?.ManufacturerData;
+            if (items == null) return false;
+
+            foreach (var item in items)
+            {
+                if (item == null || item.CompanyId != UnlockPhoneAdvertisement.CompanyId || item.Data == null)
+                    continue;
+
+                byte[] payload;
+                try
+                {
+                    CryptographicBuffer.CopyToByteArray(item.Data, out payload);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (UnlockPhoneAdvertisement.TryParse(item.CompanyId, payload, out address, out name))
+                    return true;
+            }
+
+            address = null;
+            name = null;
+            return false;
         }
 
         private void OnWatcherAdded(DeviceInformation deviceInfo, string type)

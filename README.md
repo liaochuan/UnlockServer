@@ -18,6 +18,7 @@
 - 锁屏支持按 Enter 直接解锁：后台在锁屏且信号新鲜时写 8 秒有效的在场标记，凭据提供程序据此放行人工提交，省去等待倒计时或点击解锁文字；磁贴提供独立「解锁」提交按钮，按 Enter 或点击按钮都会提交，在场标记不再触发 `SetSelected` 自动登录（避免偶发只显示「登录」按钮的界面），自动解锁的合成划屏在检测到用户输入时会跳过。
 - 本机解锁的 IPC 文件增加属主校验：只接受 SYSTEM、Administrators 或当前登录用户写入的 `unlock.*` 请求，防止同机其他用户伪造解锁指令。
 - 安装本机解锁时收紧 `C:\ProgramData\UnlockServer` 权限：`Users` 只能新建文件，不能改写/改名/删除他人文件；`local.cred` 不再对其他用户可读。更新后需以管理员重新「启用本机解锁」一次才会生效，可用 `scripts/verify-ipc-acl.ps1` 检查。
+- 新增 Android `UnlockPhone` 广播兼容：`BluetoothService` 识别 Manufacturer Data（Company ID `0xFFFF`，载荷 `USP1` + 6 字节虚拟地址）后，用固定虚拟地址和 `UnlockPhone-XXXX` 名称参与在场判定与绑定，解决 Android BLE 广播随机地址无法稳定绑定的问题；新增 `UnlockPhoneAdvertisement` 解析器及回归测试。Android 工程在仓库同级目录 `../UnlockPhone`，该功能需真机与 Windows 实机联合验证。
 
 > 构建状态：已验证（2026-12-03）。使用 VS Build Tools 2026（v143 14.44.35207）构建 Release + Provider 成功，生成 `dist\UnlockServer-2.4.1.0-portable.zip`；Provider 协议测试通过。
 

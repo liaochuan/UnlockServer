@@ -444,6 +444,36 @@ class Program
             Assert(PresenceThrottle.Due(2000, 0), "renewal after 2s must pass");
             Assert(PresenceThrottle.Due(5, int.MaxValue - 10), "tick count wrap must not stall renewal");
         });
+        Test("UnlockPhone advertisement maps the stable virtual address and name", () =>
+        {
+            var payload = new byte[] { 0x55, 0x53, 0x50, 0x31, 0x02, 0x55, 0x4C, 0xAB, 0xCD, 0xEF };
+            Assert(UnlockPhoneAdvertisement.TryParse(0xFFFF, payload, out var address, out var name), "valid UnlockPhone payload must parse");
+            Assert(address == "02:55:4C:AB:CD:EF", "virtual address mismatch: " + address);
+            Assert(name == "UnlockPhone-CDEF", "display name mismatch: " + name);
+            var second = new byte[] { 0x55, 0x53, 0x50, 0x31, 0x02, 0x55, 0x4C, 0x12, 0x34, 0x0A };
+            Assert(UnlockPhoneAdvertisement.TryParse(0xFFFF, second, out var address2, out var name2), "second valid payload must parse");
+            Assert(address2 == "02:55:4C:12:34:0A" && name2 == "UnlockPhone-340A", "name must use last four hex digits without colon");
+        });
+        Test("UnlockPhone parser rejects malformed or unrelated manufacturer data", () =>
+        {
+            var valid = new byte[] { 0x55, 0x53, 0x50, 0x31, 0x02, 0x55, 0x4C, 0xAB, 0xCD, 0xEF };
+            Assert(!UnlockPhoneAdvertisement.TryParse(0x1234, valid, out _, out _), "wrong company id must be rejected");
+            Assert(!UnlockPhoneAdvertisement.TryParse(0xFFFF, null, out _, out _), "null data must be rejected");
+            Assert(!UnlockPhoneAdvertisement.TryParse(0xFFFF, new byte[] { 0x55, 0x53 }, out _, out _), "two-byte keepalive payload must be ignored");
+            Assert(!UnlockPhoneAdvertisement.TryParse(0xFFFF, valid.Take(9).ToArray(), out _, out _), "truncated payload must be rejected");
+            Assert(!UnlockPhoneAdvertisement.TryParse(0xFFFF, valid.Concat(new byte[] { 0 }).ToArray(), out _, out _), "oversized payload must be rejected");
+            Assert(!UnlockPhoneAdvertisement.TryParse(0xFFFF, new byte[0], out _, out _), "empty payload must be rejected");
+            var badMagic = (byte[])valid.Clone(); badMagic[3] = 0x32;
+            Assert(!UnlockPhoneAdvertisement.TryParse(0xFFFF, badMagic, out _, out _), "wrong version magic must be rejected");
+            var badPrefix = (byte[])valid.Clone(); badPrefix[4] = 0x03;
+            Assert(!UnlockPhoneAdvertisement.TryParse(0xFFFF, badPrefix, out _, out _), "non-UnlockPhone virtual prefix must be rejected");
+            var badPrefix2 = (byte[])valid.Clone(); badPrefix2[6] = 0x00;
+            Assert(!UnlockPhoneAdvertisement.TryParse(0xFFFF, badPrefix2, out _, out _), "partially wrong prefix must be rejected");
+            Assert(!UnlockPhoneAdvertisement.TryParse(0x004C, valid, out _, out _), "other company ids must be rejected");
+            Assert(UnlockPhoneAdvertisement.TryParse(0xFFFF, valid, out var address, out var name), "valid payload should parse");
+            Assert(!UnlockPhoneAdvertisement.TryParse(0xFFFF, valid.Take(9).ToArray(), out address, out name), "truncated payload must fail");
+            Assert(address == null && name == null, "failed parse must clear outputs");
+        });
         Console.WriteLine("All regression scenarios passed (OS/Bluetooth side effects simulated).");
     }
 }
