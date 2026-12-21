@@ -30,7 +30,7 @@ namespace UnlockServer.ViewModels
         private string _searchText = "";
         private string _selectedAddress;
         private string _manualAddress = "";
-        private string _scanHint = "手表/手环搜不到时：断开与手机的蓝牙，打开可被发现或心率广播，也可手动输入 MAC。";
+        private string _scanHint = "手机解锁广播请搜索 UnlockPhone-XXXX 或 02:55:4C 开头的地址；手表/手环搜不到时：断开与手机的蓝牙，打开可被发现或心率广播，也可手动输入 MAC。";
 
         // 排序防抖
         private DateTime _lastSortTime = DateTime.MinValue;
@@ -310,8 +310,12 @@ namespace UnlockServer.ViewModels
 
             if (shouldSort)
             {
-                // 按配对状态和信号强度排序
-                var sorted = Devices.OrderByDescending(d => d.IsPaired).ThenByDescending(d => d.Rssi).ToList();
+                // 排序：UnlockPhone 广播设备置顶，其次已配对设备，再按信号强度降序
+                var sorted = Devices
+                    .OrderByDescending(d => d.IsUnlockPhone)
+                    .ThenByDescending(d => d.IsPaired)
+                    .ThenByDescending(d => d.Rssi)
+                    .ToList();
                 for (int i = 0; i < sorted.Count; i++)
                 {
                     var currentIndex = Devices.IndexOf(sorted[i]);
@@ -382,6 +386,9 @@ namespace UnlockServer.ViewModels
                 return true;
 
             var searchLower = _searchText.ToLower();
+            // UnlockPhone 广播使用固定虚拟地址；允许用应用中文名“解锁广播”搜索。
+            if (device.IsUnlockPhone && "解锁广播".IndexOf(searchLower, StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
             return (device.Name?.ToLower().Contains(searchLower) ?? false) ||
                    (device.Address?.ToLower().Contains(searchLower) ?? false);
         }

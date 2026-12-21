@@ -246,6 +246,13 @@
                                                     Visibility="{Binding IsPaired, Converter={StaticResource BoolToVisibilityConverter}}">
                                                 <TextBlock Text="已配对" FontSize="9" Foreground="White"/>
                                             </Border>
+                                            <!-- UnlockPhone 广播标签 -->
+                                            <Border Background="{StaticResource SuccessBrush}"
+                                                    CornerRadius="3" Padding="4,1" Margin="6,0,0,0"
+                                                    VerticalAlignment="Center"
+                                                    Visibility="{Binding IsUnlockPhone, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                <TextBlock Text="解锁广播" FontSize="9" Foreground="#12121A" FontWeight="SemiBold"/>
+                                            </Border>
                                         </StackPanel>
                                         <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
                                             <Border Background="{StaticResource SurfaceBrush}" 

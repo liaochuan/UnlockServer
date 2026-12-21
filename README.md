@@ -19,6 +19,7 @@
 - 本机解锁的 IPC 文件增加属主校验：只接受 SYSTEM、Administrators 或当前登录用户写入的 `unlock.*` 请求，防止同机其他用户伪造解锁指令。
 - 安装本机解锁时收紧 `C:\ProgramData\UnlockServer` 权限：`Users` 只能新建文件，不能改写/改名/删除他人文件；`local.cred` 不再对其他用户可读。更新后需以管理员重新「启用本机解锁」一次才会生效，可用 `scripts/verify-ipc-acl.ps1` 检查。
 - 新增 Android `UnlockPhone` 广播兼容：`BluetoothService` 识别 Manufacturer Data（Company ID `0xFFFF`，载荷 `USP1` + 6 字节虚拟地址）后，用固定虚拟地址和 `UnlockPhone-XXXX` 名称参与在场判定与绑定，解决 Android BLE 广播随机地址无法稳定绑定的问题；新增 `UnlockPhoneAdvertisement` 解析器及回归测试。Android 工程在仓库同级目录 `../UnlockPhone`，该功能需真机与 Windows 实机联合验证。
+- 设备列表优化：UnlockPhone 广播设备（解析载荷后显式标记，不凭地址前缀推断）固定置顶并显示「解锁广播」徽标；支持用虚拟地址后缀、`UnlockPhone-XXXX` 或中文名「解锁广播」搜索，搜索提示补充手机广播说明，避免被附近大量 BLE 设备淹没。
 
 > 构建状态：已验证（2026-12-03）。使用 VS Build Tools 2026（v143 14.44.35207）构建 Release + Provider 成功，生成 `dist\UnlockServer-2.4.1.0-portable.zip`；Provider 协议测试通过。
 

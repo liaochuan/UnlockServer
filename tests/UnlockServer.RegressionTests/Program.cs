@@ -474,6 +474,52 @@ class Program
             Assert(!UnlockPhoneAdvertisement.TryParse(0xFFFF, valid.Take(9).ToArray(), out address, out name), "truncated payload must fail");
             Assert(address == null && name == null, "failed parse must clear outputs");
         });
+        Test("device dialog lists UnlockPhone broadcasts before paired and stronger devices", () =>
+        {
+            BluetoothService.Shared.Devices.Add(new BluetoothDeviceModel { Address = "AA:BB:CC:DD:EE:FF", Name = "PairedBand", Type = "BLE", Rssi = -40, IsPaired = true, LastSeen = DateTime.Now });
+            BluetoothService.Shared.Devices.Add(new BluetoothDeviceModel { Address = "11:22:33:44:55:66", Name = "StrongDevice", Type = "BLE", Rssi = -45, LastSeen = DateTime.Now });
+            BluetoothService.Shared.Devices.Add(new BluetoothDeviceModel { Address = "02:55:4C:12:34:56", Name = "UnlockPhone-3456", Type = "BLE", Rssi = -87, IsUnlockPhone = true, LastSeen = DateTime.Now });
+            using var vm = new DeviceListViewModel(0);
+            Call(vm, "RefreshDeviceList");
+            Assert(vm.Devices.Count == 3, "expected all three devices in the list");
+            Assert(vm.Devices[0].Address == "02:55:4C:12:34:56", "UnlockPhone broadcast must be listed first");
+            Assert(vm.Devices[1].Address == "AA:BB:CC:DD:EE:FF" && vm.Devices[2].Address == "11:22:33:44:55:66",
+                "other devices must keep paired-then-RSSI order");
+        });
+        Test("device dialog only prioritizes devices explicitly marked as UnlockPhone", () =>
+        {
+            BluetoothService.Shared.Devices.Add(new BluetoothDeviceModel { Address = "02:55:4C:99:88:77", Name = "ManualLookalike", Type = "BLE", Rssi = -30, LastSeen = DateTime.Now });
+            BluetoothService.Shared.Devices.Add(new BluetoothDeviceModel { Address = "02:55:4C:12:34:56", Name = "UnlockPhone-3456", Type = "BLE", Rssi = -90, IsUnlockPhone = true, LastSeen = DateTime.Now });
+            using var vm = new DeviceListViewModel(0);
+            Call(vm, "RefreshDeviceList");
+            Assert(vm.Devices.Count == 2 && vm.Devices[0].Name == "UnlockPhone-3456" && vm.Devices[1].Name == "ManualLookalike",
+                "only explicitly marked UnlockPhone devices may be prioritized");
+        });
+        Test("device dialog finds UnlockPhone by suffix, virtual address and Chinese alias", () =>
+        {
+            BluetoothService.Shared.Devices.Add(new BluetoothDeviceModel { Address = "02:55:4C:12:34:56", Name = "UnlockPhone-3456", Type = "BLE", Rssi = -87, IsUnlockPhone = true, LastSeen = DateTime.Now });
+            BluetoothService.Shared.Devices.Add(new BluetoothDeviceModel { Address = "AA:BB:CC:DD:EE:FF", Name = "Watch", Type = "BLE", Rssi = -50, LastSeen = DateTime.Now });
+            using var vm = new DeviceListViewModel(0);
+            Call(vm, "RefreshDeviceList");
+            vm.SearchText = "3456";
+            Assert(vm.Devices.Count == 1 && vm.Devices[0].Address == "02:55:4C:12:34:56", "suffix search must find UnlockPhone");
+            vm.SearchText = "02:55:4c:12";
+            Assert(vm.Devices.Count == 1 && vm.Devices[0].Name == "UnlockPhone-3456", "virtual address search must find UnlockPhone");
+            vm.SearchText = "解锁广播";
+            Assert(vm.Devices.Count == 1 && vm.Devices[0].Address == "02:55:4C:12:34:56", "Chinese alias must find UnlockPhone");
+            vm.SearchText = "UnlockPhone";
+            Assert(vm.Devices.Count == 1 && vm.Devices[0].Name == "UnlockPhone-3456", "English name search must find UnlockPhone");
+            vm.SearchText = "Watch";
+            Assert(vm.Devices.Count == 1 && vm.Devices[0].Name == "Watch", "normal device name search must still work");
+            vm.SearchText = "解锁广播";
+            Assert(vm.Devices.Count == 1, "Chinese alias must not match ordinary devices");
+        });
+        Test("device dialog hint explains how to find UnlockPhone broadcasts", () =>
+        {
+            using var vm = new DeviceListViewModel(0);
+            Assert(vm.ScanHint.Contains("UnlockPhone-XXXX") && vm.ScanHint.Contains("02:55:4C"),
+                "scan hint must tell users to search UnlockPhone-XXXX or 02:55:4C");
+        });
         Console.WriteLine("All regression scenarios passed (OS/Bluetooth side effects simulated).");
     }
 }

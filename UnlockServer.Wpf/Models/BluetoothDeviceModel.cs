@@ -21,7 +21,8 @@ namespace UnlockServer.Models
             return new BluetoothDeviceModel
             {
                 Name = Name, Address = Address, Rssi = Rssi, Type = Type,
-                IsPaired = IsPaired, IsConnected = IsConnected, LastSeen = LastSeen
+                IsPaired = IsPaired, IsConnected = IsConnected, LastSeen = LastSeen,
+                IsUnlockPhone = IsUnlockPhone
             };
         }
 
@@ -154,6 +155,13 @@ namespace UnlockServer.Models
                 return 0;
             }
         }
+
+        /// <summary>
+        /// 是否来自 UnlockPhone 广播载荷（由 BluetoothService 解析 Manufacturer Data 后显式标记）。
+        /// 这类设备在列表中优先展示，避免被附近大量随机 BLE 设备淹没。
+        /// 不要仅凭 02:55:4C 地址前缀推断，避免误标其他本地管理地址设备。
+        /// </summary>
+        public bool IsUnlockPhone { get; set; }
 
         /// <summary>
         /// 显示名称（优先设备名，无则显示地址）

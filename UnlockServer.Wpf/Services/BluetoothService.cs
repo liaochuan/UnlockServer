@@ -587,7 +587,8 @@ namespace UnlockServer.Services
             // Android 标准 BLE 广播使用会轮换的随机地址，无法直接绑定真实 MAC。
             // UnlockPhone 在 Manufacturer Data 中携带稳定虚拟地址，这里整体替换为虚拟地址，
             // 使其与现有按地址匹配的在场判定、RSSI 刷新和绑定配置兼容。
-            if (TryGetUnlockPhoneAdvertisement(args.Advertisement, out var virtualAddress, out var virtualName))
+            var isUnlockPhone = TryGetUnlockPhoneAdvertisement(args.Advertisement, out var virtualAddress, out var virtualName);
+            if (isUnlockPhone)
             {
                 address = virtualAddress;
                 name = virtualName;
@@ -603,7 +604,7 @@ namespace UnlockServer.Services
                     if ((now - observedAt).TotalSeconds <= ScanSilenceThresholdSeconds)
                         ClearStall();
                 }
-                Upsert(address, name, args.RawSignalStrengthInDBm, "BLE", false, observedAt);
+                Upsert(address, name, args.RawSignalStrengthInDBm, "BLE", false, observedAt, isUnlockPhone);
             }
         }
 
@@ -1114,7 +1115,7 @@ namespace UnlockServer.Services
             RefreshConnectionState(address);
         }
 
-        private void Upsert(string address, string name, short rssi, string type, bool isPaired, DateTime observedAt = default)
+        private void Upsert(string address, string name, short rssi, string type, bool isPaired, DateTime observedAt = default, bool isUnlockPhone = false)
         {
             var isNew = !_devices.ContainsKey(address);
             var isConnected = IsConnected(address);
@@ -1127,6 +1128,7 @@ namespace UnlockServer.Services
                     Type = type,
                     IsPaired = isPaired,
                     IsConnected = isConnected,
+                    IsUnlockPhone = isUnlockPhone,
                     LastSeen = observedAt
                 },
                 (_, previous) =>
@@ -1136,6 +1138,8 @@ namespace UnlockServer.Services
                         existing.Name = name;
                     if (isPaired)
                         existing.IsPaired = true;
+                    if (isUnlockPhone)
+                        existing.IsUnlockPhone = true;
                     if (observedAt > existing.LastSeen)
                     {
                         existing.Rssi = rssi;
