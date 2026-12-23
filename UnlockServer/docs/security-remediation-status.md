@@ -25,7 +25,7 @@
 | `dotnet run --project tests\UnlockServer.RegressionTests -c Debug` | 0 | 129 个回归场景 `PASS`，0 失败（含最终审查修复后的 Provider 注册校验/原地升级迁移 2 个新增场景） |
 | `powershell -ExecutionPolicy Bypass -File scripts\build-wpf.ps1 -Configuration Release -WithProvider` | 0 | WPF Release 与原生 x64 Provider 构建成功；仅既有 `taskschd.dll` MSB3305 警告 |
 | `powershell -ExecutionPolicy Bypass -File scripts\package-portable.ps1`（2026-12-23 重建 `2.5.0.0` 发布包） | 0 | 生成 `dist\UnlockServer-2.5.0.0-portable.zip`（1,819,015 字节）；stage 与 zip 均为 9 项：7 个白名单运行文件 + `使用说明.txt` + `SHA256SUMS.txt`。zip 容器哈希会随重新打包/测试夹具重跑而变化，发布核对以 `verify-artifacts.ps1` 与 `SHA256SUMS.txt` 为准 |
-| `powershell -ExecutionPolicy Bypass -File scripts\verify-artifacts.ps1 -Zip dist\UnlockServer-2.5.0.0-portable.zip` | 0 | `Entries: 9; SHA256SUMS.txt matches all file hashes.`；2026-12-23 包（1,819,015 字节，修改时间 2026-12-23 11:03:02）SHA-256 为 `4CE4963C1CAE8ABAF640B51C953FAB7C7F0BC269D53D9281FE53A3A060458A55`（该哈希仅为当前产物快照，重新打包会变化） |
+| `powershell -ExecutionPolicy Bypass -File scripts\verify-artifacts.ps1 -Zip dist\UnlockServer-2.5.0.0-portable.zip` | 0 | `Entries: 9; SHA256SUMS.txt matches all file hashes.`；2026-12-23 包（1,819,015 字节，当前修改时间 2026-12-23 11:06:40）SHA-256 为 `90D87A9BA4982B83572684AB9B3D34C158DAC37E6AEAD67BBEE34B720CBBCCAE`（该哈希仅为当前产物快照，重新打包会变化） |
 | `powershell -ExecutionPolicy Bypass -File tests\package-artifacts.test.ps1 -Configuration Release` | 0 | `Passed: 12; Failed: 0`（白名单/篡改/额外/缺失/清单不匹配负向夹具） |
 | `powershell -ExecutionPolicy Bypass -File tests\install-acl.test.ps1` | 0 | `Passed: 71; Failed: 0`；脚本末尾提示管理员正向安装/ACL/任务/Provider runtime 未验证 |
 | `powershell -ExecutionPolicy Bypass -File scripts\test-ipc-acl.ps1` | 0 | `IPC ACL negative fixture tests passed (12 case(s)).`；夹具内部按预期报告宽松 ACL 34 项问题后以退出码 0 完成负向测试 |
