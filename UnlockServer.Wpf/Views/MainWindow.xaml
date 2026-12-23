@@ -301,9 +301,12 @@
                     </Grid>
                 </Grid>
 
-                <Border Grid.Row="1" Style="{StaticResource CardStyle}" Padding="12"
-                        Visibility="{Binding IsTabUnlock, Converter={StaticResource BoolToVisibilityConverter}}">
-                    <Grid>
+                <ScrollViewer Grid.Row="1"
+                              VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled"
+                              Visibility="{Binding IsTabUnlock, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <Border Style="{StaticResource CardStyle}" Padding="12">
+                        <Grid>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
@@ -416,7 +419,8 @@
                                        FontSize="11" Foreground="{StaticResource TextDisabledBrush}" TextWrapping="Wrap" Margin="0,2,0,0"/>
                         </StackPanel>
                     </Grid>
-                </Border>
+                    </Border>
+                </ScrollViewer>
 
                 <Border Grid.Row="1" Style="{StaticResource CardStyle}" Padding="12"
                         Visibility="{Binding IsTabRules, Converter={StaticResource BoolToVisibilityConverter}}">

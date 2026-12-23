@@ -13,6 +13,7 @@ namespace UnlockServer.Views
     public partial class DeviceListWindow : Window
     {
         private readonly DeviceListViewModel _viewModel;
+        private BluetoothDeviceModel _pairingDevice;
 
         public string SelectedAddress { get; private set; }
         public int SelectedBluetoothType { get; private set; }
@@ -78,35 +79,64 @@ namespace UnlockServer.Views
             Close();
         }
 
-        private void PairPhoneCodeBox_PasswordChanged(object sender, RoutedEventArgs e)
+        private void DeviceListBox_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
         {
-            if (_viewModel != null)
-                _viewModel.PhonePairCode = PairPhoneCodeBox.Password;
+            if (_viewModel == null || PairingOverlay.Visibility == Visibility.Visible) return;
+            var device = _viewModel.SelectedDevice;
+            if (device == null || !device.IsUnpairedPhoneBeacon) return;
+
+            // 点击列表中的未配对解锁广播设备：弹出配对码输入对话框，不直接作为普通设备绑定。
+            _pairingDevice = device;
+            PairingDeviceNameText.Text = "设备：" + device.DisplayName;
+            PairingErrorText.Text = "";
+            PairPhoneCodeBox.Clear();
+            PairingOverlay.Visibility = Visibility.Visible;
+            PairPhoneCodeBox.Focus();
         }
 
-        private void PairPhoneButton_Click(object sender, RoutedEventArgs e)
+        private void CancelPairingButton_Click(object sender, RoutedEventArgs e)
         {
-            string error;
-            if (_viewModel.TryPairPhoneBeacon(_viewModel.PhonePairLabel, PairPhoneCodeBox.Password, out error))
+            ClosePairingDialog();
+        }
+
+        private void ConfirmPairingButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_pairingDevice == null) return;
+            string code = PairPhoneCodeBox.Password;
+            if (string.IsNullOrWhiteSpace(code))
             {
-                // 成功后立即清空输入框，不在界面保留完整配对码。
+                PairingErrorText.Text = "请输入手机显示的配对码";
+                return;
+            }
+
+            string error;
+            if (_viewModel.TryPairPhoneBeacon(_pairingDevice, code, out error))
+            {
                 PairPhoneCodeBox.Clear();
-                _viewModel.PhonePairCode = "";
-                _viewModel.PairingStatusText = string.IsNullOrEmpty(_viewModel.LastPairedDevice?.Name)
-                    ? "已配对并添加手机设备"
-                    : "已配对并添加：" + _viewModel.LastPairedDevice.Name;
-                RefreshDeviceListSafe();
+                PairingOverlay.Visibility = Visibility.Collapsed;
+                _pairingDevice = null;
+                string message = string.IsNullOrEmpty(_viewModel.LastPairedDevice?.Name)
+                    ? "配对成功，已添加手机设备"
+                    : "配对成功，已添加：" + _viewModel.LastPairedDevice.Name;
+                MessageDialog.ShowSuccess(message, owner: this);
+                DialogResult = true;
+                Close();
             }
             else
             {
-                // 错误信息由 ViewModel 生成，不含完整配对码/密钥。
-                _viewModel.PairingStatusText = error;
+                PairingErrorText.Text = error;
+                PairPhoneCodeBox.Clear();
+                MessageDialog.ShowError("配对失败：" + error, owner: this);
             }
         }
 
-        private void RefreshDeviceListSafe()
+        private void ClosePairingDialog()
         {
-            try { _viewModel.StartScanning(); } catch { }
+            PairingOverlay.Visibility = Visibility.Collapsed;
+            _pairingDevice = null;
+            PairPhoneCodeBox.Clear();
+            PairingErrorText.Text = "";
+            _viewModel.SelectedDevice = null;
         }
 
         /// <summary>

@@ -32,9 +32,7 @@ namespace UnlockServer.ViewModels
         private string _searchText = "";
         private string _selectedAddress;
         private string _manualAddress = "";
-        private string _scanHint = "手机认证广播请先在下方输入名称与配对码完成配对（配对后显示「解锁广播」）；手表/手环搜不到时：断开与手机的蓝牙，打开可被发现或心率广播，也可手动输入 MAC。旧版 UnlockPhone-XXXX / 02:55:4C 广播默认禁用。";
-        private string _phonePairLabel = "";
-        private string _phonePairCode = "";
+        private string _scanHint = "手机认证广播（解锁广播）设备会置顶显示，名称由手机端设置：点击列表中的解锁广播设备并输入手机显示的配对码完成配对；旧版 UnlockPhone-XXXX / 02:55:4C 广播默认禁用。手表/手环搜不到时：断开与手机的蓝牙，打开可被发现或心率广播，也可手动输入 MAC。";
         private string _pairingStatusText = "";
 
         // 排序防抖
@@ -74,6 +72,7 @@ namespace UnlockServer.ViewModels
                     OnPropertyChanged(nameof(IsClassicBluetooth));
                     OnPropertyChanged(nameof(IsBLE));
                     OnPropertyChanged(nameof(IsAllBluetooth));
+                    OnPropertyChanged(nameof(IsUnlockPhoneFilter));
                     FilterDevices();
                 }
             }
@@ -103,6 +102,15 @@ namespace UnlockServer.ViewModels
             set
             {
                 if (value) BluetoothType = 0;
+            }
+        }
+
+        public bool IsUnlockPhoneFilter
+        {
+            get => _bluetoothType == 3;
+            set
+            {
+                if (value) BluetoothType = 3;
             }
         }
 
@@ -153,18 +161,6 @@ namespace UnlockServer.ViewModels
             set => SetProperty(ref _selectedAddress, value);
         }
 
-        public string PhonePairLabel
-        {
-            get => _phonePairLabel;
-            set => SetProperty(ref _phonePairLabel, value);
-        }
-
-        public string PhonePairCode
-        {
-            get => _phonePairCode;
-            set => SetProperty(ref _phonePairCode, value);
-        }
-
         public string PairingStatusText
         {
             get => _pairingStatusText;
@@ -181,7 +177,6 @@ namespace UnlockServer.ViewModels
         public ICommand SelectCommand { get; }
         public ICommand RefreshCommand { get; }
         public ICommand UseManualAddressCommand { get; }
-        public ICommand PairPhoneBeaconCommand { get; }
 
         #endregion
 
@@ -210,12 +205,6 @@ namespace UnlockServer.ViewModels
             SelectCommand = new RelayCommand(SelectDevice, CanSelectDevice);
             RefreshCommand = new RelayCommand(_ => RestartScanning());
             UseManualAddressCommand = new RelayCommand(UseManualAddress);
-            PairPhoneBeaconCommand = new RelayCommand(_ =>
-            {
-                string error;
-                if (!TryPairPhoneBeacon(PhonePairLabel, PhonePairCode, out error))
-                    PairingStatusText = error;
-            });
         }
 
         #endregion
@@ -223,76 +212,98 @@ namespace UnlockServer.ViewModels
         #region 公共方法
 
         /// <summary>
-        /// 配对手机 v2 认证广播：验证 32 位十六进制配对码、查重并保存到管理员加密密钥库，
-        /// 创建逻辑地址 phone:&lt;KeyId&gt; 的 BoundDevice（BLE、启用、不保持连接），通知蓝牙服务重载。
-        /// 密钥重载或设备持久化回调失败时回滚本次新增密钥（不删除既有重复密钥）；
-        /// 错误信息不回显配对码或密钥，并引导管理员修复/重新配对。
+        /// 配对扫描列表中点击的未配对 USP2 解锁广播设备：用该设备最近一次广播载荷验证配对码，
+        /// 通过后按手机设置的名称保存管理员加密密钥库并创建逻辑地址 phone:&lt;KeyId&gt; 的 BoundDevice；
+        /// 不匹配/广播过期/保存或回调失败均 fail-closed，失败时回滚本次新增密钥。
         /// </summary>
-        public bool TryPairPhoneBeacon(string label, string pairingCode, out string error)
+        public bool TryPairPhoneBeacon(BluetoothDeviceModel device, string pairingCode, out string error, long? nowUnixMs = null)
         {
             error = "";
-            string trimmedLabel = (label ?? "").Trim();
-            if (trimmedLabel.Length == 0)
+            if (device == null || !device.IsUnpairedPhoneBeacon ||
+                device.BeaconPayload == null || device.BeaconPayload.Length != UnlockPhoneBeacon.PayloadLength)
             {
-                error = "请输入设备名称";
+                error = "未收到该手机最新的解锁广播，请靠近手机后重试";
                 PairingStatusText = error;
                 return false;
             }
 
-            PairedPhone phone;
-            if (!_phoneKeyStore.TryAdd(trimmedLabel, pairingCode ?? "", out phone, out error))
-            {
-                if (string.IsNullOrEmpty(error)) error = "配对失败";
-                PairingStatusText = error;
-                return false;
-            }
-
-            var paired = new BoundDevice
-            {
-                Name = phone.Label,
-                Address = "phone:" + phone.KeyId,
-                BluetoothType = 2,
-                Enabled = true,
-                MaintainConnection = false
-            };
-
-            _bluetoothService.ReloadPhoneKeys();
-            if (_bluetoothService.PhoneKeyLoadFailed)
-            {
-                bool rolledBack = RollbackNewlyAddedKey(phone.KeyId);
-                error = ConfigNotice.BuildPhoneKeyLoadFailureNotice() +
-                    (rolledBack ? " 本次配对密钥已回滚，请修复后重新配对。" : " 本次配对密钥回滚未确认，请管理员手工检查密钥库。");
-                PairingStatusText = error;
-                return false;
-            }
-
+            byte[] key = null;
             try
             {
-                _onPhonePaired?.Invoke(new BoundDevice
+                if (!UnlockPhoneBeacon.TryParsePairingCode(pairingCode ?? "", out key))
                 {
-                    Name = paired.Name,
-                    Address = paired.Address,
-                    BluetoothType = paired.BluetoothType,
-                    Enabled = paired.Enabled,
-                    MaintainConnection = paired.MaintainConnection
-                });
-            }
-            catch (Exception ex)
-            {
-                LogHelper.WriteLine("保存配对绑定设备失败: " + ex.GetType().Name);
-                bool rolledBack = RollbackNewlyAddedKey(phone.KeyId);
-                error = rolledBack
-                    ? "保存配对设备失败，已回滚本次配对密钥；请以管理员身份检查配置权限后重试。"
-                    : "保存配对设备失败且配对密钥回滚未确认；请管理员检查密钥库后重新配对。";
-                PairingStatusText = error;
-                return false;
-            }
+                    error = "配对码格式不正确：请输入手机显示的 32 位十六进制配对码（可含 - 或空格）";
+                    PairingStatusText = error;
+                    return false;
+                }
 
-            LastPairedDevice = paired;
-            PhonePairCode = "";
-            PairingStatusText = "已配对并添加：" + paired.DisplayName;
-            OnPropertyChanged(nameof(LastPairedDevice));
-            return true;
+                long now = nowUnixMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                if (!UnlockPhoneBeacon.TryVerify(key, device.BeaconPayload, now, out _))
+                {
+                    error = "配对码与该手机的解锁广播不匹配，或广播已过期；请确认手机显示的最新配对码并靠近后重试";
+                    PairingStatusText = error;
+                    return false;
+                }
+
+                string label = UnlockPhoneBeacon.NormalizeDeviceName(string.IsNullOrWhiteSpace(device.Name) ? null : device.Name);
+                PairedPhone phone;
+                if (!_phoneKeyStore.TryAddKey(label, key, out phone, out error))
+                {
+                    if (string.IsNullOrEmpty(error)) error = "配对失败";
+                    PairingStatusText = error;
+                    return false;
+                }
+
+                var paired = new BoundDevice
+                {
+                    Name = phone.Label,
+                    Address = "phone:" + phone.KeyId,
+                    BluetoothType = 2,
+                    Enabled = true,
+                    MaintainConnection = false
+                };
+
+                _bluetoothService.ReloadPhoneKeys();
+                if (_bluetoothService.PhoneKeyLoadFailed)
+                {
+                    bool rolledBack = RollbackNewlyAddedKey(phone.KeyId);
+                    error = ConfigNotice.BuildPhoneKeyLoadFailureNotice() +
+                        (rolledBack ? " 本次配对密钥已回滚，请修复后重新配对。" : " 本次配对密钥回滚未确认，请管理员手工检查密钥库。");
+                    PairingStatusText = error;
+                    return false;
+                }
+
+                try
+                {
+                    _onPhonePaired?.Invoke(new BoundDevice
+                    {
+                        Name = paired.Name,
+                        Address = paired.Address,
+                        BluetoothType = paired.BluetoothType,
+                        Enabled = paired.Enabled,
+                        MaintainConnection = paired.MaintainConnection
+                    });
+                }
+                catch (Exception ex)
+                {
+                    LogHelper.WriteLine("保存配对绑定设备失败: " + ex.GetType().Name);
+                    bool rolledBack = RollbackNewlyAddedKey(phone.KeyId);
+                    error = rolledBack
+                        ? "保存配对设备失败，已回滚本次配对密钥；请以管理员身份检查配置权限后重试。"
+                        : "保存配对设备失败且配对密钥回滚未确认；请管理员检查密钥库后重新配对。";
+                    PairingStatusText = error;
+                    return false;
+                }
+
+                LastPairedDevice = paired;
+                PairingStatusText = "已配对并添加：" + paired.DisplayName;
+                OnPropertyChanged(nameof(LastPairedDevice));
+                return true;
+            }
+            finally
+            {
+                if (key != null) Array.Clear(key, 0, key.Length);
+            }
         }
 
         /// <summary>只删除本次刚新增的 KeyId，随后重载验证器；回滚失败只记录异常类型。</summary>
@@ -348,7 +359,8 @@ namespace UnlockServer.ViewModels
 
         private bool CanSelectDevice(object parameter)
         {
-            return SelectedDevice != null;
+            // 未配对解锁广播必须经配对对话框验证配对码后添加，不能直接作为普通设备绑定。
+            return SelectedDevice != null && !SelectedDevice.IsUnpairedPhoneBeacon;
         }
 
         private void SelectDevice(object parameter)
@@ -356,6 +368,11 @@ namespace UnlockServer.ViewModels
             if (SelectedDevice == null)
             {
                 MessageDialog.ShowWarning("请选择一个设备！");
+                return;
+            }
+            if (SelectedDevice.IsUnpairedPhoneBeacon)
+            {
+                MessageDialog.ShowInfo("请直接点击该解锁广播设备并输入手机显示的配对码完成配对。");
                 return;
             }
 
@@ -480,6 +497,10 @@ namespace UnlockServer.ViewModels
                 existing.Type = device.Type;
                 existing.LastSeen = device.LastSeen;
                 existing.IsConnected = device.IsConnected;
+                existing.IsUnlockPhone = device.IsUnlockPhone;
+                existing.IsUnpairedPhoneBeacon = device.IsUnpairedPhoneBeacon;
+                if (device.BeaconPayload != null)
+                    existing.BeaconPayload = (byte[])device.BeaconPayload.Clone();
                 if (device.IsPaired)
                     existing.IsPaired = true;
             }
@@ -507,6 +528,7 @@ namespace UnlockServer.ViewModels
         {
             if (_bluetoothType == 1 && device.Type != "Classic") return false;
             if (_bluetoothType == 2 && device.Type != "BLE") return false;
+            if (_bluetoothType == 3 && !device.IsUnlockPhone) return false;
             if (string.IsNullOrWhiteSpace(_searchText))
                 return true;
 

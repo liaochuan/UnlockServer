@@ -236,6 +236,7 @@ namespace UnlockServer.ViewModels
             TestUnlockCommand = new RelayCommand(TestUnlock, _ => CanTestUnlock);
 
             BluetoothService.Shared.AllowLegacyPhoneBeacon = _settings.AllowLegacyPhoneBeacon;
+            BluetoothService.Shared.PhoneNameChanged += OnPhoneNameChanged;
             ReloadPhoneKeysFromStore(false);
             RefreshLocalUnlockStatus();
             InitializeUnlockManager();
@@ -841,7 +842,33 @@ namespace UnlockServer.ViewModels
             RefreshSetupHint();
         }
 
-        public void Cleanup() => StopMonitoring();
+        public void Cleanup()
+        {
+            BluetoothService.Shared.PhoneNameChanged -= OnPhoneNameChanged;
+            StopMonitoring();
+        }
+
+        private void OnPhoneNameChanged(string address, string name)
+        {
+            if (string.IsNullOrWhiteSpace(address) || string.IsNullOrWhiteSpace(name)) return;
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null) return;
+            dispatcher.BeginInvoke(new Action(() => ApplyPhoneNameFromBroadcast(address, name)));
+        }
+
+        private void ApplyPhoneNameFromBroadcast(string address, string name)
+        {
+            var device = BoundDevices.FirstOrDefault(d =>
+                d.IsPhoneBeacon &&
+                string.Equals(d.NormalizedAddress, address, StringComparison.OrdinalIgnoreCase));
+            if (device == null) return;
+            string normalized = UnlockPhoneBeacon.NormalizeDeviceName(name);
+            if (string.Equals(device.Name, normalized, StringComparison.Ordinal)) return;
+            device.Name = normalized;
+            Settings.Devices = BoundDevices.ToList();
+            if (!_configService.SaveSettings(Settings))
+                LogHelper.WriteLine("保存手机设备名称失败");
+        }
 
         private void InitializeUnlockManager()
         {

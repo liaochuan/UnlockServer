@@ -174,7 +174,7 @@ namespace UnlockServer.Views
                 Owner = this
             };
 
-            if (deviceListWindow.ShowDialog() == true)
+            if (deviceListWindow.ShowDialog() == true && !string.IsNullOrWhiteSpace(deviceListWindow.SelectedAddress))
             {
                 _viewModel.AddBoundDevice(deviceListWindow.SelectedAddress, deviceListWindow.SelectedBluetoothType);
             }

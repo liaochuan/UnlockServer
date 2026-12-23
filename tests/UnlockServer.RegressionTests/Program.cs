@@ -1119,6 +1119,51 @@ class Program
                 resolution.Phone != null && resolution.Phone.KeyId == "918ef2367d1ea6d9",
                 "valid USP2 payload with a paired key must resolve to phone:<KeyId> and label");
         });
+        Test("USPN name is bounded and unpaired USP2 is shown for pairing without being verified", () =>
+        {
+            var payload = UnlockPhoneBeacon.CreateDeviceNamePayload("我的手机");
+            Assert(UnlockPhoneBeacon.TryParseDeviceName(payload, out var name) && name == "我的手机",
+                "USPN device name must roundtrip UTF-8");
+            Assert(UnlockPhoneBeacon.NormalizeDeviceName("   ") == UnlockPhoneBeacon.DefaultDeviceName,
+                "blank name must fallback to default");
+            var longName = UnlockPhoneBeacon.NormalizeDeviceName("中文设备名称超过二十字节长度测试");
+            Assert(System.Text.Encoding.UTF8.GetByteCount(longName) <= UnlockPhoneBeacon.DeviceNameMaxBytes && longName.Length > 0,
+                "long name must be truncated to 20 UTF-8 bytes on codepoint boundary");
+            Assert(!UnlockPhoneBeacon.TryParseDeviceName(null, out _) &&
+                !UnlockPhoneBeacon.TryParseDeviceName(new byte[] { 0x55, 0x53, 0x50, 0x4E }, out _),
+                "empty/invalid USPN must be rejected");
+            const long now = 1000L * 5000 + 1000;
+            var unknown = UnlockPhoneBeacon.ExpectedPayload(HexBytes("101112131415161718191A1B1C1D1E1F"), 1000);
+            var resolution = PhoneBeaconAdvertisementResolver.Resolve(new[]
+            {
+                new PhoneBeaconManufacturerData(0xFFFF, UnlockPhoneBeacon.CreateDeviceNamePayload("手机甲")),
+                new PhoneBeaconManufacturerData(0xFFFF, unknown)
+            }, now, new PhoneBeaconVerifier(Array.Empty<PairedPhone>()), true);
+            Assert(resolution.Kind == PhoneBeaconResolutionKind.UnpairedV2 &&
+                resolution.Name == "手机甲" && resolution.Payload != null &&
+                resolution.Address == null && resolution.Phone == null && resolution.IsUnlockPhone &&
+                !resolution.UsedLegacy,
+                "unpaired USP2 must resolve to listing candidate with USPN name and no logical address/presence");
+        });
+        Test("device dialog filter 解锁广播 lists unpaired and paired UnlockPhone devices", () =>
+        {
+            BluetoothService.Shared.Devices.Add(new BluetoothDeviceModel { Address = "AA:BB:CC:DD:EE:FF", Name = "Watch", Type = "BLE", Rssi = -40, LastSeen = DateTime.Now });
+            BluetoothService.Shared.Devices.Add(new BluetoothDeviceModel { Address = "11:22:33:44:55:66", Name = "手机甲", Type = "BLE", Rssi = -70, IsUnlockPhone = true,
+                IsUnpairedPhoneBeacon = true, BeaconPayload = new byte[22], LastSeen = DateTime.Now });
+            BluetoothService.Shared.Devices.Add(new BluetoothDeviceModel { Address = "phone:918ef2367d1ea6d9", Name = "手机乙", Type = "BLE", Rssi = -60, IsUnlockPhone = true, LastSeen = DateTime.Now });
+            using var vm = new DeviceListViewModel(0);
+            Call(vm, "RefreshDeviceList");
+            Assert(vm.Devices.Count == 3 && vm.Devices[0].IsUnlockPhone && vm.Devices[1].IsUnlockPhone,
+                "UnlockPhone broadcasts must be pinned first including unpaired candidates");
+            vm.IsUnlockPhoneFilter = true;
+            Assert(vm.BluetoothType == 3 && vm.Devices.Count == 2 && vm.Devices.All(d => d.IsUnlockPhone),
+                "解锁广播 filter must show only UnlockPhone broadcasts");
+            vm.SelectedDevice = vm.Devices.First(d => d.IsUnpairedPhoneBeacon);
+            Assert(!vm.SelectCommand.CanExecute(null),
+                "unpaired broadcast must not be selected as a normal bound device without pairing dialog");
+            vm.SelectedDevice = vm.Devices.First(d => !d.IsUnpairedPhoneBeacon);
+            Assert(vm.SelectCommand.CanExecute(null), "paired unlock broadcast remains selectable");
+        });
         Test("ordinary or malformed BLE devices are not misreported as UnlockPhone", () =>
         {
             const long now = 1000L * 5000 + 1000;

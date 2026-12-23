@@ -22,7 +22,9 @@ namespace UnlockServer.Models
             {
                 Name = Name, Address = Address, Rssi = Rssi, Type = Type,
                 IsPaired = IsPaired, IsConnected = IsConnected, LastSeen = LastSeen,
-                IsUnlockPhone = IsUnlockPhone
+                IsUnlockPhone = IsUnlockPhone,
+                IsUnpairedPhoneBeacon = IsUnpairedPhoneBeacon,
+                BeaconPayload = BeaconPayload == null ? null : (byte[])BeaconPayload.Clone()
             };
         }
 
@@ -162,6 +164,15 @@ namespace UnlockServer.Models
         /// 不要仅凭 02:55:4C 地址前缀推断，避免误标其他本地管理地址设备。
         /// </summary>
         public bool IsUnlockPhone { get; set; }
+
+        /// <summary>
+        /// 合法形状的 USP2 广播但尚未用已保存密钥验证：仅用于扫描列表展示与点击配对，
+        /// 不参与在场判定/自动解锁，地址为原始 BLE 地址。
+        /// </summary>
+        public bool IsUnpairedPhoneBeacon { get; set; }
+
+        /// <summary>未配对 USP2 设备最近一次载荷快照（仅用于点击配对时验证输入的配对码）。</summary>
+        public byte[] BeaconPayload { get; set; }
 
         /// <summary>
         /// 显示名称（优先设备名，无则显示地址）

@@ -314,7 +314,9 @@ namespace UnlockServer
 
                 foreach (var bound in enabled)
                 {
+                    // 未配对解锁广播只用于列表展示/点击配对，即使恰好与某个已绑定原始地址相同也绝不计入在场。
                     var found = snapshot.FirstOrDefault(p =>
+                        !p.IsUnpairedPhoneBeacon &&
                         p.Address.Equals(bound.Address, StringComparison.OrdinalIgnoreCase));
 
                     bool inRange;

@@ -207,6 +207,8 @@ namespace UnlockServer.Views
     {
         public static void ShowError(string text) => throw new Exception(text);
         public static void ShowWarning(string text) => throw new Exception(text);
+        public static void ShowInfo(string text) => throw new Exception(text);
+        public static void ShowSuccess(string text) => throw new Exception(text);
     }
     public class ActionToast
     {

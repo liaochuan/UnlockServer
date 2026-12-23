@@ -77,6 +77,18 @@ namespace UnlockServer.Services
         private volatile int _scanGeneration;
         private readonly PhoneKeyStore _phoneKeyStore = new PhoneKeyStore();
         private readonly PhoneBeaconVerifier _phoneBeaconVerifier = new PhoneBeaconVerifier(null);
+        // 按原始 BLE 地址缓存 USP2 主广播与 USPN scan response，供 WinRT 分开上报两类事件时合并。
+        private sealed class PhoneAdvertisementHistory
+        {
+            public byte[] Payload;
+            public long PayloadAtMs;
+            public string Name;
+            public long NameAtMs;
+        }
+        private readonly Dictionary<ulong, PhoneAdvertisementHistory> _phoneAdvertisementHistory =
+            new Dictionary<ulong, PhoneAdvertisementHistory>();
+        private const long PhonePayloadCacheMs = 10000;
+        private const long PhoneNameCacheMs = 30000;
         private volatile bool _allowLegacyPhoneBeacon;
         private volatile bool _phoneKeyLoadFailed;
         private int _legacyPhoneBeaconWarningLogged;
@@ -117,6 +129,8 @@ namespace UnlockServer.Services
         public event EventHandler<BluetoothDeviceModel> DeviceDiscovered;
         public event EventHandler<BluetoothDeviceModel> DeviceUpdated;
         public event EventHandler<string> DeviceLost;
+        /// <summary>已配对手机通过 USPN 上报的新名称（逻辑地址 phone:&lt;KeyId&gt;，新名称）。</summary>
+        public event Action<string, string> PhoneNameChanged;
 
         public BluetoothService()
         {
@@ -433,7 +447,9 @@ namespace UnlockServer.Services
 
         public List<BluetoothDeviceModel> GetDevices()
         {
+            var now = DateTime.Now;
             return _devices.Values
+                .Where(d => PhoneCandidatePolicy.IsFreshUnpairedCandidate(d, now))
                 .OrderByDescending(d => d.IsPaired)
                 .ThenByDescending(d => d.Rssi)
                 .ToList();
@@ -444,8 +460,10 @@ namespace UnlockServer.Services
             if (string.IsNullOrEmpty(address)) return null;
             var normalizedAddress = BluetoothDiscover.NormalizeAddress(address);
             if (string.IsNullOrEmpty(normalizedAddress)) return null;
-            _devices.TryGetValue(normalizedAddress, out var device);
-            return device;
+            if (_devices.TryGetValue(normalizedAddress, out var device) &&
+                PhoneCandidatePolicy.IsFreshUnpairedCandidate(device, DateTime.Now))
+                return device;
+            return null;
         }
 
         public BluetoothDeviceModel AddManualDevice(string address, string name = "", int? type = null)
@@ -578,19 +596,14 @@ namespace UnlockServer.Services
                     ScanningMode = BluetoothLEScanningMode.Active
                 };
 
-                try
-                {
-                    _advWatcher.SignalStrengthFilter.InRangeThresholdInDBm = -90;
-                    _advWatcher.SignalStrengthFilter.OutOfRangeThresholdInDBm = -100;
-                    _advWatcher.SignalStrengthFilter.OutOfRangeTimeout = TimeSpan.FromSeconds(5);
-                    _advWatcher.SignalStrengthFilter.SamplingInterval = TimeSpan.FromSeconds(1);
-                }
-                catch { }
-
+                // 不要给 BluetoothLEAdvertisementWatcher 设置 SignalStrengthFilter：
+                // WinRT 会按 RSSI 采样合并/抑制同一 BLE 地址的重复广播；手机端采用就地刷新并保持
+                // 广播地址稳定后，保留该滤波器会导致配对设备十几秒收不到事件（显示“信号已过期/已离开”），
+                // 随后触发扫描停摆重启又恢复。RSSI 有效性、阈值与滞回由应用层自行判断。
                 TryApplyLowLatency(_advWatcher);
                 _advWatcher.Received += AdvWatcher_Received;
                 _advWatcher.Start();
-                LogHelper.WriteLine("BLE 广播扫描（Active + RSSI 滤波）已启动");
+                LogHelper.WriteLine("BLE 广播扫描（Active，接收全部广播事件）已启动");
             }
             catch (Exception ex)
             {
@@ -630,22 +643,9 @@ namespace UnlockServer.Services
         {
             // WinRT reports 127 for out-of-range devices.
             if (!IsValidRssi(args.RawSignalStrengthInDBm)) return;
-            var address = BluetoothDiscover.FormatFromUlong(args.BluetoothAddress);
-            if (string.IsNullOrEmpty(address)) return;
+            var rawAddress = BluetoothDiscover.FormatFromUlong(args.BluetoothAddress);
+            if (string.IsNullOrEmpty(rawAddress)) return;
 
-            var name = args.Advertisement?.LocalName;
-            // UnlockPhone v2（USP2）只能在已配对密钥验证通过后替换为逻辑地址 phone:<KeyId>；
-            // 验证失败的 USP2 整体忽略，绝不降级到 legacy USP1 或真实随机地址。
-            var resolution = ResolveAdvertisement(args.Advertisement, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            if (resolution.Kind == PhoneBeaconResolutionKind.Ignored) return;
-            var isUnlockPhone = resolution.Kind == PhoneBeaconResolutionKind.MatchedV2 ||
-                resolution.Kind == PhoneBeaconResolutionKind.MatchedLegacy;
-            if (isUnlockPhone)
-            {
-                address = resolution.Address;
-                name = resolution.Name;
-                if (resolution.UsedLegacy) WarnLegacyPhoneBeaconOnce();
-            }
             var observedAt = args.Timestamp.LocalDateTime;
             lock (_scanLock)
             {
@@ -657,17 +657,83 @@ namespace UnlockServer.Services
                     if ((now - observedAt).TotalSeconds <= ScanSilenceThresholdSeconds)
                         ClearStall();
                 }
-                Upsert(address, name, args.RawSignalStrengthInDBm, "BLE", false, observedAt, isUnlockPhone);
+
+                var nowUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var resolution = ResolveAdvertisement(args.Advertisement, args.BluetoothAddress, nowUnixMs);
+                if (resolution.Kind == PhoneBeaconResolutionKind.Ignored) return;
+
+                var address = rawAddress;
+                var name = args.Advertisement?.LocalName;
+                var isUnlockPhone = resolution.Kind == PhoneBeaconResolutionKind.MatchedV2 ||
+                    resolution.Kind == PhoneBeaconResolutionKind.MatchedLegacy ||
+                    resolution.Kind == PhoneBeaconResolutionKind.UnpairedV2;
+                var isUnpaired = resolution.Kind == PhoneBeaconResolutionKind.UnpairedV2;
+                string phoneNameNotifyAddress = null;
+                string phoneNameNotify = null;
+                if (resolution.Kind == PhoneBeaconResolutionKind.MatchedV2)
+                {
+                    address = resolution.Address;
+                    name = resolution.Name;
+                    bool phoneNameChanged = !_devices.TryGetValue(address, out var existingPhone) ||
+                        !string.Equals(existingPhone.Name, name, StringComparison.Ordinal);
+                    if (_devices.TryGetValue(rawAddress, out var rawEntry) && rawEntry.IsUnpairedPhoneBeacon)
+                    {
+                        ((ICollection<KeyValuePair<string, BluetoothDeviceModel>>)_devices)
+                            .Remove(new KeyValuePair<string, BluetoothDeviceModel>(rawAddress, rawEntry));
+                    }
+                    if (phoneNameChanged && !string.IsNullOrWhiteSpace(resolution.AdvertisedName) &&
+                        !string.IsNullOrWhiteSpace(name))
+                    {
+                        phoneNameNotifyAddress = address;
+                        phoneNameNotify = name;
+                    }
+                }
+                else if (resolution.Kind == PhoneBeaconResolutionKind.UnpairedV2)
+                {
+                    // 未配对 USP2 只作为扫描列表候选（原始随机地址），不参与绑定设备的在场/自动解锁匹配；
+                    // 同一手机可能因广播地址变化出现新地址，按名称只保留最新候选，旧地址由短超时清理。
+                    name = resolution.Name;
+                    RemoveDuplicateUnpairedCandidates(rawAddress, name);
+                }
+                else if (resolution.Kind == PhoneBeaconResolutionKind.MatchedLegacy)
+                {
+                    address = resolution.Address;
+                    name = resolution.Name;
+                    if (resolution.UsedLegacy) WarnLegacyPhoneBeaconOnce();
+                }
+
+                Upsert(address, name, args.RawSignalStrengthInDBm, "BLE", false, observedAt,
+                    isUnlockPhone, isUnpaired, resolution.Payload);
+                if (phoneNameNotifyAddress != null)
+                    PhoneNameChanged?.Invoke(phoneNameNotifyAddress, phoneNameNotify);
+            }
+        }
+
+        /// <summary>同名未配对候选只保留当前最新原始地址，避免 BLE 地址轮换导致列表累积重复设备。</summary>
+        private void RemoveDuplicateUnpairedCandidates(string currentAddress, string currentName)
+        {
+            if (string.IsNullOrWhiteSpace(currentAddress) || string.IsNullOrWhiteSpace(currentName))
+                return;
+            foreach (var entry in _devices)
+            {
+                if (!PhoneCandidatePolicy.ShouldRemoveUnpairedCandidate(entry.Value, currentAddress, currentName))
+                    continue;
+                if (((ICollection<KeyValuePair<string, BluetoothDeviceModel>>)_devices).Remove(entry))
+                    DeviceLost?.Invoke(this, entry.Key);
             }
         }
 
         /// <summary>
         /// 复制 CompanyId=0xFFFF 的 Manufacturer Data 后交给纯解析器决策：
-        /// 任一合法 USP2 命中；失败 USP2 忽略整包；USP1 仅显式开启 legacy 开关时解析。
+        /// 已验证 USP2 命中；未绑定/验证失败但形状合法的 USP2 标记 UnpairedV2 供列表配对（不作在场证据）；
+        /// 畸形 USP2 忽略；USPN 仅提供设备名；USP1 仅显式开启 legacy 开关时解析。
+        /// 调用方持有 _scanLock。
         /// </summary>
-        private PhoneBeaconResolution ResolveAdvertisement(BluetoothLEAdvertisement advertisement, long nowUnixMs)
+        private PhoneBeaconResolution ResolveAdvertisement(BluetoothLEAdvertisement advertisement, ulong rawId, long nowUnixMs)
         {
             var items = new List<PhoneBeaconManufacturerData>();
+            bool hasUsp2Syntax = false;
+            bool hasNameSyntax = false;
             var source = advertisement?.ManufacturerData;
             if (source != null)
             {
@@ -686,8 +752,70 @@ namespace UnlockServer.Services
                     }
                     if (payload == null) continue;
                     items.Add(new PhoneBeaconManufacturerData(item.CompanyId, payload));
+                    if (payload.Length >= 4 && payload[0] == 0x55 && payload[1] == 0x53 &&
+                        payload[2] == 0x50 && payload[3] == 0x32)
+                        hasUsp2Syntax = true;
+                    else if (payload.Length >= 4 && payload[0] == 0x55 && payload[1] == 0x53 &&
+                        payload[2] == 0x50 && payload[3] == 0x4E)
+                        hasNameSyntax = true;
                 }
             }
+
+            _phoneAdvertisementHistory.TryGetValue(rawId, out var history);
+            bool hasPhoneData = hasUsp2Syntax || hasNameSyntax;
+            if (hasPhoneData && history == null)
+            {
+                history = new PhoneAdvertisementHistory();
+                _phoneAdvertisementHistory[rawId] = history;
+            }
+
+            if (hasPhoneData && history != null)
+            {
+                foreach (var item in items)
+                {
+                    var data = item.Data;
+                    if (data == null || item.CompanyId != UnlockPhoneBeacon.CompanyId) continue;
+                    if (UnlockPhoneBeacon.TryParseDeviceName(data, out var parsedName))
+                    {
+                        history.Name = parsedName;
+                        history.NameAtMs = nowUnixMs;
+                    }
+                    else if (data.Length == UnlockPhoneBeacon.PayloadLength &&
+                             data[0] == 0x55 && data[1] == 0x53 && data[2] == 0x50 && data[3] == 0x32)
+                    {
+                        history.Payload = (byte[])data.Clone();
+                        history.PayloadAtMs = nowUnixMs;
+                    }
+                }
+            }
+
+            // Android/USP2 主广播与 USPN scan response 在部分 WinRT 驱动上分两次事件上报，同原始地址短时缓存合并。
+            if (history != null)
+            {
+                if (!hasUsp2Syntax && history.Payload != null &&
+                    nowUnixMs >= history.PayloadAtMs && nowUnixMs - history.PayloadAtMs <= PhonePayloadCacheMs)
+                {
+                    items.Add(new PhoneBeaconManufacturerData(UnlockPhoneBeacon.CompanyId, (byte[])history.Payload.Clone()));
+                }
+                if (!hasNameSyntax && !string.IsNullOrEmpty(history.Name) &&
+                    nowUnixMs >= history.NameAtMs && nowUnixMs - history.NameAtMs <= PhoneNameCacheMs)
+                {
+                    items.Add(new PhoneBeaconManufacturerData(UnlockPhoneBeacon.CompanyId,
+                        UnlockPhoneBeacon.CreateDeviceNamePayload(history.Name)));
+                }
+            }
+
+            if (_phoneAdvertisementHistory.Count > 128)
+            {
+                var stale = new List<ulong>();
+                foreach (var pair in _phoneAdvertisementHistory)
+                {
+                    long last = Math.Max(pair.Value.PayloadAtMs, pair.Value.NameAtMs);
+                    if (nowUnixMs >= last && nowUnixMs - last > 60000) stale.Add(pair.Key);
+                }
+                foreach (var key in stale) _phoneAdvertisementHistory.Remove(key);
+            }
+
             return PhoneBeaconAdvertisementResolver.Resolve(
                 items, nowUnixMs, _phoneBeaconVerifier, _allowLegacyPhoneBeacon);
         }
@@ -1165,7 +1293,9 @@ namespace UnlockServer.Services
             RefreshConnectionState(address);
         }
 
-        private void Upsert(string address, string name, short rssi, string type, bool isPaired, DateTime observedAt = default, bool isUnlockPhone = false)
+        private void Upsert(string address, string name, short rssi, string type, bool isPaired,
+            DateTime observedAt = default, bool isUnlockPhone = false,
+            bool isUnpairedPhoneBeacon = false, byte[] beaconPayload = null)
         {
             var isNew = !_devices.ContainsKey(address);
             var isConnected = IsConnected(address);
@@ -1179,6 +1309,8 @@ namespace UnlockServer.Services
                     IsPaired = isPaired,
                     IsConnected = isConnected,
                     IsUnlockPhone = isUnlockPhone,
+                    IsUnpairedPhoneBeacon = isUnpairedPhoneBeacon,
+                    BeaconPayload = beaconPayload == null ? null : (byte[])beaconPayload.Clone(),
                     LastSeen = observedAt
                 },
                 (_, previous) =>
@@ -1190,6 +1322,11 @@ namespace UnlockServer.Services
                         existing.IsPaired = true;
                     if (isUnlockPhone)
                         existing.IsUnlockPhone = true;
+                    if (isUnpairedPhoneBeacon)
+                    {
+                        existing.IsUnpairedPhoneBeacon = true;
+                        existing.BeaconPayload = beaconPayload == null ? null : (byte[])beaconPayload.Clone();
+                    }
                     if (observedAt > existing.LastSeen)
                     {
                         existing.Rssi = rssi;
@@ -1300,8 +1437,10 @@ namespace UnlockServer.Services
                     !kv.Value.IsPaired &&
                     !kv.Value.IsConnected &&
                     !IsPinned(kv.Key) &&
-                    kv.Value.LastSeen != DateTime.MinValue &&
-                    (now - kv.Value.LastSeen).TotalSeconds > DeviceTimeoutSeconds)
+                    (kv.Value.IsUnpairedPhoneBeacon
+                        ? PhoneCandidatePolicy.IsStaleUnpairedCandidate(kv.Value, now)
+                        : kv.Value.LastSeen != DateTime.MinValue &&
+                          (now - kv.Value.LastSeen).TotalSeconds > DeviceTimeoutSeconds))
                 .ToList();
 
             foreach (var entry in timeoutDevices)

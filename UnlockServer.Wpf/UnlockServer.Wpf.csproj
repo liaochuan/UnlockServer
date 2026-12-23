@@ -112,6 +112,7 @@
     <Compile Include="Services\UnlockPhoneBeacon.cs" />
     <Compile Include="Services\PhoneKeyStore.cs" />
     <Compile Include="Services\PhoneBeaconVerifier.cs" />
+    <Compile Include="Services\PhoneCandidatePolicy.cs" />
     <Compile Include="Services\DeviceStore.cs" />
     <Compile Include="Services\ConfigNotice.cs" />
     <Compile Include="Services\ConfigService.cs" />

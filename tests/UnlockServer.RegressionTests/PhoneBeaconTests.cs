@@ -146,17 +146,38 @@ static class PhoneBeaconTests
 
             var failed = PhoneBeaconAdvertisementResolver.Resolve(
                 new[] { new PhoneBeaconManufacturerData(0xFFFF, unknownPayload) }, now, verifier, true);
-            Assert(failed.Kind == PhoneBeaconResolutionKind.Ignored && failed.Address == null &&
-                failed.Name == null && failed.Phone == null,
-                "unknown-key USP2 must be ignored, not downgraded");
+            Assert(failed.Kind == PhoneBeaconResolutionKind.UnpairedV2 && failed.Address == null &&
+                failed.Name == UnlockPhoneBeacon.DefaultDeviceName && failed.Phone == null &&
+                failed.IsUnlockPhone && failed.Payload != null && !failed.UsedLegacy,
+                "unknown-key USP2 must be listed as unpaired candidate only, not verified/legacy");
 
             var failedWithLegacy = PhoneBeaconAdvertisementResolver.Resolve(new[]
             {
                 new PhoneBeaconManufacturerData(0xFFFF, unknownPayload),
                 new PhoneBeaconManufacturerData(0xFFFF, legacyPayload)
             }, now, verifier, true);
-            Assert(failedWithLegacy.Kind == PhoneBeaconResolutionKind.Ignored && failedWithLegacy.Address == null,
-                "failed USP2 must not fall back to another legacy payload in same advertisement");
+            Assert(failedWithLegacy.Kind == PhoneBeaconResolutionKind.UnpairedV2 &&
+                failedWithLegacy.Address == null && !failedWithLegacy.UsedLegacy,
+                "unpaired USP2 must not fall back to another legacy payload in same advertisement");
+
+            var namedUnpaired = PhoneBeaconAdvertisementResolver.Resolve(new[]
+            {
+                new PhoneBeaconManufacturerData(0xFFFF, unknownPayload),
+                new PhoneBeaconManufacturerData(0xFFFF, UnlockPhoneBeacon.CreateDeviceNamePayload("我的手机A"))
+            }, now, verifier, false);
+            Assert(namedUnpaired.Kind == PhoneBeaconResolutionKind.UnpairedV2 &&
+                namedUnpaired.Name == "我的手机A" && namedUnpaired.Payload != null &&
+                namedUnpaired.Address == null && namedUnpaired.Phone == null,
+                "USPN scan response must provide phone-set name for unpaired list entry");
+
+            var namedMatched = PhoneBeaconAdvertisementResolver.Resolve(new[]
+            {
+                new PhoneBeaconManufacturerData(0xFFFF, UnlockPhoneBeacon.CreateDeviceNamePayload("手机新名称")),
+                new PhoneBeaconManufacturerData(0xFFFF, HexBytes(Payload1000))
+            }, now, verifier, false);
+            Assert(namedMatched.Kind == PhoneBeaconResolutionKind.MatchedV2 &&
+                namedMatched.Address == "phone:" + KeyId && namedMatched.Name == "手机新名称",
+                "USPN device name must override stored label for paired broadcast display");
 
             var validAfterFailed = PhoneBeaconAdvertisementResolver.Resolve(new[]
             {
@@ -188,6 +209,48 @@ static class PhoneBeaconTests
                 new[] { new PhoneBeaconManufacturerData(0x004C, new byte[] { 1, 2, 3 }) }, now, verifier, false);
             Assert(unrelated.Kind == PhoneBeaconResolutionKind.NotPhone,
                 "unrelated manufacturer data must remain a normal BLE device");
+        });
+
+        Test("unpaired phone candidates expire quickly and dedupe by current name", () =>
+        {
+            var now = new DateTime(2026, 12, 23, 12, 0, 0, DateTimeKind.Local);
+            var candidate = new BluetoothDeviceModel
+            {
+                Address = "AA:BB:CC:DD:EE:01",
+                Name = "我的手机",
+                Type = "BLE",
+                IsUnlockPhone = true,
+                IsUnpairedPhoneBeacon = true,
+                LastSeen = now.AddSeconds(-1)
+            };
+            Assert(PhoneCandidatePolicy.IsFreshUnpairedCandidate(candidate, now),
+                "recent unpaired candidate must remain visible");
+            candidate.LastSeen = now.AddMilliseconds(-PhoneCandidatePolicy.UnpairedPhoneCandidateTimeoutMs - 1);
+            Assert(!PhoneCandidatePolicy.IsFreshUnpairedCandidate(candidate, now),
+                "stale unpaired candidate must be hidden after short timeout");
+            Assert(PhoneCandidatePolicy.IsStaleUnpairedCandidate(candidate, now),
+                "stale unpaired candidate must be eligible for cleanup");
+            candidate.LastSeen = DateTime.MinValue;
+            Assert(!PhoneCandidatePolicy.IsFreshUnpairedCandidate(candidate, now) &&
+                PhoneCandidatePolicy.IsStaleUnpairedCandidate(candidate, now),
+                "unpaired candidate without timestamp must fail closed");
+
+            candidate.LastSeen = now;
+            var other = candidate.Copy();
+            other.Address = "AA:BB:CC:DD:EE:02";
+            Assert(PhoneCandidatePolicy.ShouldRemoveUnpairedCandidate(other,
+                    currentAddress: "AA:BB:CC:DD:EE:03", currentName: "我的手机"),
+                "different raw address with same current name must be removed to avoid duplicates");
+            Assert(!PhoneCandidatePolicy.ShouldRemoveUnpairedCandidate(other,
+                    currentAddress: "AA:BB:CC:DD:EE:02", currentName: "我的手机"),
+                "current raw address must not be removed");
+            Assert(!PhoneCandidatePolicy.ShouldRemoveUnpairedCandidate(other,
+                    currentAddress: "AA:BB:CC:DD:EE:03", currentName: "新名称"),
+                "different old name is handled by short expiry, not treated as same-name duplicate");
+            other.IsUnpairedPhoneBeacon = false;
+            Assert(!PhoneCandidatePolicy.ShouldRemoveUnpairedCandidate(other,
+                    currentAddress: "AA:BB:CC:DD:EE:03", currentName: "我的手机"),
+                "paired/ordinary devices must not be removed as unpaired duplicates");
         });
     }
 }
@@ -419,21 +482,49 @@ static class PhoneKeyStoreTests
             Assert(store.Remove(KeyId), "store must remain usable after recovery");
         }));
 
-        Test("DeviceListViewModel pairing saves key, builds logical device and sanitizes errors", () => WithStore((dir, dataPath, store, protector) =>
+        static BluetoothDeviceModel PendingPhone(string name, long now, byte[] payload = null)
         {
+            var key = payload ?? UnlockPhoneBeacon.ExpectedPayload(HexBytes(KeyHex), (uint)UnlockPhoneBeacon.SlotAt(now));
+            return new BluetoothDeviceModel
+            {
+                Name = name,
+                Address = "AA:BB:CC:DD:EE:FF",
+                Type = "BLE",
+                IsUnlockPhone = true,
+                IsUnpairedPhoneBeacon = true,
+                BeaconPayload = key
+            };
+        }
+
+        Test("DeviceListViewModel pairs clicked unpaired broadcast using phone name and sanitizes errors", () => WithStore((dir, dataPath, store, protector) =>
+        {
+            const long now = 1000L * 5000L + 1000L;
             var received = new List<BoundDevice>();
             using var vm = new DeviceListViewModel(2, phoneKeyStore: store, onPhonePaired: received.Add);
-            Assert(vm.PairPhoneBeaconCommand != null, "PairPhoneBeaconCommand must exist");
-            Assert(vm.ScanHint.Contains("配对") && vm.ScanHint.Contains("UnlockPhone-XXXX") &&
-                vm.ScanHint.Contains("02:55:4C"), "scan hint must describe pairing while retaining legacy hint tokens");
+            Assert(vm.ScanHint.Contains("配对") && vm.ScanHint.Contains("手机认证广播") &&
+                vm.ScanHint.Contains("手机端设置") && vm.ScanHint.Contains("UnlockPhone-XXXX") &&
+                vm.ScanHint.Contains("02:55:4C"), "scan hint must describe phone-set name and pairing flow");
 
+            var device = PendingPhone("My Phone", now);
             string error = "unset";
-            Assert(vm.TryPairPhoneBeacon("My Phone", "not-a-code-123456789012345678901234", out error) == false &&
+            Assert(vm.TryPairPhoneBeacon(device, "not-a-code-123456789012345678901234", out error, now) == false &&
                 error.Contains("32 位十六进制") && !error.Contains("not-a-code-123456789012345678901234"),
                 "malformed pairing code must fail with sanitized message");
             Assert(store.LoadAll().Count == 0, "failed pairing must not save key");
 
-            Assert(vm.TryPairPhoneBeacon("My Phone", PairingCode, out error), "valid pairing must succeed: " + error);
+            Assert(!vm.TryPairPhoneBeacon(device, "101112131415161718191A1B1C1D1E1F", out error, now) &&
+                error.Contains("不匹配") && !error.Contains(KeyHex) && !error.Contains(PairingCode),
+                "wrong pairing code must fail against clicked device payload without leaking secrets: " + error);
+            Assert(store.LoadAll().Count == 0, "wrong pairing code must not save key");
+
+            var staleDevice = PendingPhone("Stale Phone", now - 30000L);
+            Assert(!vm.TryPairPhoneBeacon(staleDevice, PairingCode, out error, now) &&
+                error.Contains("不匹配"), "expired device broadcast must not accept pairing code");
+            Assert(store.LoadAll().Count == 0, "stale payload pairing must not save key");
+            Assert(!vm.TryPairPhoneBeacon(null, PairingCode, out error, now) && error.Contains("最新"),
+                "missing clicked device must fail closed");
+
+            Assert(vm.TryPairPhoneBeacon(device, PairingCode, out error, now), "valid pairing must succeed: " + error);
             Assert(string.IsNullOrEmpty(error), "successful pairing must clear error");
             var loaded = store.LoadAll();
             Assert(loaded.Count == 1 && loaded[0].KeyId == KeyId && loaded[0].Label == "My Phone", "paired key not stored");
@@ -441,33 +532,36 @@ static class PhoneKeyStoreTests
                 vm.LastPairedDevice.Address == "phone:" + KeyId && vm.LastPairedDevice.BluetoothType == 2 &&
                 vm.LastPairedDevice.Enabled && !vm.LastPairedDevice.MaintainConnection,
                 "paired BoundDevice fields mismatch");
-            Assert(received.Count == 1 && received[0].Address == "phone:" + KeyId, "paired callback must receive device");
+            Assert(received.Count == 1 && received[0].Address == "phone:" + KeyId && received[0].Name == "My Phone",
+                "paired callback must receive phone-set name and device");
             Assert(BluetoothService.Shared.ReloadPhoneKeysCalls > 0, "pairing must notify BluetoothService reload");
             Assert(!vm.PairingStatusText.Contains(KeyHex) && !vm.PairingStatusText.Contains(PairingCode),
                 "status text must not display key or full pairing code");
 
-            Assert(!vm.TryPairPhoneBeacon("Duplicate", PairingCode.Replace("-", ""), out error) &&
-                !string.IsNullOrEmpty(error) && !error.Contains(PairingCode.Replace("-", "")),
+            var duplicate = PendingPhone("Duplicate", now);
+            Assert(!vm.TryPairPhoneBeacon(duplicate, PairingCode.Replace("-", ""), out error, now) &&
+                !string.IsNullOrEmpty(error) && error.Contains("已存在") && !error.Contains(PairingCode.Replace("-", "")),
                 "duplicate KeyId must be rejected without echoing code");
             Assert(vm.LastPairedDevice.Address == "phone:" + KeyId, "duplicate pairing must not trigger another add");
-
-            Assert(!vm.TryPairPhoneBeacon("   ", "101112131415161718191A1B1C1D1E1F", out error),
-                "blank label must be rejected");
+            Assert(UnlockPhoneBeacon.NormalizeDeviceName("   ") == UnlockPhoneBeacon.DefaultDeviceName,
+                "blank phone name must fall back to default device name");
         }));
 
         Test("DeviceListViewModel rolls back newly added key when device save callback fails and allows same code retry", () => WithStore((dir, dataPath, store, protector) =>
         {
+            const long now = 1000L * 5000L + 1000L;
+            var device = PendingPhone("My Phone", now);
             int callbackAttempts = 0;
             var received = new List<BoundDevice>();
-            Action<BoundDevice> callback = device =>
+            Action<BoundDevice> callback = d =>
             {
                 callbackAttempts++;
                 if (callbackAttempts == 1) throw new IOException("synthetic device persistence failure");
-                received.Add(device);
+                received.Add(d);
             };
             using var vm = new DeviceListViewModel(2, phoneKeyStore: store, onPhonePaired: callback);
             string error;
-            Assert(!vm.TryPairPhoneBeacon("My Phone", PairingCode, out error),
+            Assert(!vm.TryPairPhoneBeacon(device, PairingCode, out error, now),
                 "device save callback failure must fail pairing");
             Assert(!string.IsNullOrEmpty(error) && error.Contains("回滚") &&
                 !error.Contains(PairingCode) && !error.Contains(KeyHex),
@@ -481,7 +575,7 @@ static class PhoneKeyStoreTests
             Assert(!vm.PairingStatusText.Contains(PairingCode) && !vm.PairingStatusText.Contains(KeyHex),
                 "pairing status must not leak code/key");
 
-            Assert(vm.TryPairPhoneBeacon("My Phone", PairingCode, out error),
+            Assert(vm.TryPairPhoneBeacon(device, PairingCode, out error, now),
                 "same pairing code must be retryable after rollback: " + error);
             Assert(store.LoadAll().Count == 1 && received.Count == 1 &&
                 vm.LastPairedDevice != null && vm.LastPairedDevice.Address == "phone:" + KeyId,
@@ -490,11 +584,13 @@ static class PhoneKeyStoreTests
 
         Test("DeviceListViewModel rolls back pairing when Bluetooth key reload fails closed", () => WithStore((dir, dataPath, store, protector) =>
         {
+            const long now = 1000L * 5000L + 1000L;
+            var device = PendingPhone("My Phone", now);
             var received = new List<BoundDevice>();
             using var vm = new DeviceListViewModel(2, phoneKeyStore: store, onPhonePaired: received.Add);
             BluetoothService.Shared.PhoneKeyLoadFailed = true;
             string error;
-            Assert(!vm.TryPairPhoneBeacon("My Phone", PairingCode, out error),
+            Assert(!vm.TryPairPhoneBeacon(device, PairingCode, out error, now),
                 "key reload failure must fail pairing");
             Assert(error.Contains("手机配对密钥库损坏或不可信") && error.Contains("手机认证解锁已禁用") &&
                 error.Contains("管理员") && error.Contains("重新配对") &&
@@ -503,7 +599,7 @@ static class PhoneKeyStoreTests
             Assert(store.LoadAll().Count == 0 && received.Count == 0,
                 "reload failure must roll back key and not invoke device callback");
             BluetoothService.Shared.PhoneKeyLoadFailed = false;
-            Assert(vm.TryPairPhoneBeacon("My Phone", PairingCode, out error),
+            Assert(vm.TryPairPhoneBeacon(device, PairingCode, out error, now),
                 "repair retry after reload failure must succeed: " + error);
             Assert(store.LoadAll().Count == 1 && received.Count == 1, "repaired retry must persist device");
         }));

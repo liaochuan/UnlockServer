@@ -46,6 +46,13 @@
 - 修改点被上游吸收后，从清单中删除，不留过时描述。
 - 构建 / 测试结论必须来自实际执行；未执行的项标注「未验证」。
 
+### 当前版本与协议约定
+
+- 当前程序集版本为 `2.6.0.0`（`UnlockServer.Wpf/Properties/AssemblyInfo.cs`）；2026-12-23 的扫描列表配对/设备名/筛选/解锁页滚动改动及验证结论记录在 `README.md` 顶部清单与验证块中。2026-12-23 已在 worktree 执行 `scripts\package-portable.ps1` 生成 `dist\UnlockServer-2.6.0.0-portable.zip`（1,821,935 字节，SHA256 `62EC387589319AB96B11E574C2B17BCC752446348520A74144C039CA50E2469D`；stage/zip 各 9 项且哈希匹配）；2.6.0.0 尚未发布 Release。主工作区既有 `dist\UnlockServer-2.5.0.0-portable.zip` 是上一轮产物，不要与 2.6.0.0 混淆。
+- `UnlockPhone` 配对认证主广播保持 `USP2` 22 字节不变；scan response 的 Manufacturer Data 为 Company ID `0xFFFF`、`USPN`（`55 53 50 4E`）+ UTF-8 设备名（1..20 字节，默认 `解锁广播`，按 Unicode 码点截断）。`USPN` 仅用于列表显示/保存名称，不参与认证。`BluetoothService` 按原始 BLE 地址短时缓存最近 `USP2` 载荷（约 10 秒）与 `USPN` 名称（约 30 秒），以合并 WinRT 分次上报的主广播与 scan response。`BluetoothLEAdvertisementWatcher` 不得设置 `SignalStrengthFilter`：WinRT 会按 RSSI 采样合并/抑制同一地址的重复广播，手机端采用 `setAdvertisingData`/`setScanResponseData` 就地刷新保持地址稳定后会周期性漏事件（状态显示“信号已过期/已离开”再恢复）；RSSI 有效性与阈值/滞回由应用层处理。
+- 形状合法但未配对/未知密钥的 `USP2` 返回 `UnpairedV2`，仅以原始 BLE 地址作为扫描列表「待配对」候选（`IsUnlockPhone=true`、`IsUnpairedPhoneBeacon=true`），不得计入在场、自动解锁或回退 `USP1`；未配对候选按 `PhoneCandidatePolicy` 仅保留约 10 秒（`GetDevices` 立即隐藏过期项、清理定时器移除），同名候选只保留最新原始地址，避免改名或广播地址轮换累积重复设备；点击候选设备应弹出配对码对话框，用该设备最近一次 `USP2` 载荷验证配对码，成功后按手机名称保存密钥与逻辑地址 `phone:<KeyId>`，失败（格式/不匹配或过期/重复/落盘失败）不得保留未回滚密钥或泄露配对码与密钥。已配对手机通过 `USPN` 改名时由 `BluetoothService.PhoneNameChanged` 通知 `MainViewModel` 更新 `BoundDevices` 名称并保存（不回显密钥）。设备列表筛选类型 `BluetoothType = 3` 表示「解锁广播」。
+- 配对码只能经配对对话框的 `PasswordBox` 输入并在验证后清空，不写入日志、通知、界面文本或 `devices.json`；相关回归测试在 `tests/UnlockServer.RegressionTests`。
+
 ### 敏感数据
 
 - 禁止入库：`unlockserver.ini`（含 AES 加密的账号密码、服务器地址、设备 MAC）、`*.log`、`bin/`、`obj/`、`packages/`、签名证书与私钥（`*.pfx`、`*.snk`、`*.pem`、`*.key`）、真实账号密码 / token。

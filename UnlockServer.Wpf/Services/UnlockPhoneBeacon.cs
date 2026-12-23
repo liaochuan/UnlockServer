@@ -20,7 +20,10 @@ namespace UnlockServer.Services
         public const ushort CompanyId = 0xFFFF;
         public const long SlotSeconds = 5;
         public const int PayloadLength = 22;
+        public const int DeviceNameMaxBytes = 20;
+        public const string DefaultDeviceName = "解锁广播";
         public static readonly byte[] Magic = { 0x55, 0x53, 0x50, 0x32 }; // "USP2"
+        public static readonly byte[] NameMagic = { 0x55, 0x53, 0x50, 0x4E }; // "USPN"
 
         private const int KeySize = 16;
         private const long SlotMillis = SlotSeconds * 1000L;
@@ -32,9 +35,72 @@ namespace UnlockServer.Services
 
         // 内部校验使用私有副本，避免公开的 Magic 数组被调用方改写后影响协议。
         private static readonly byte[] MagicBytes = { 0x55, 0x53, 0x50, 0x32 };
+        private static readonly byte[] NameMagicBytes = { 0x55, 0x53, 0x50, 0x4E };
         private static readonly byte[] IdDomain = Encoding.ASCII.GetBytes("UnlockPhone-v2-id");
         private static readonly byte[] TagDomain = Encoding.ASCII.GetBytes("UnlockPhone-v2-tag");
         private static readonly byte[] KeyIdDomain = Encoding.ASCII.GetBytes("UnlockPhone-v2-key");
+
+        /// <summary>去除首尾空白；空值回退默认名称；超过 20 字节 UTF-8 按 Unicode 标量截断，不切坏编码。</summary>
+        public static string NormalizeDeviceName(string raw)
+        {
+            string trimmed = (raw ?? "").Trim();
+            if (trimmed.Length == 0) return DefaultDeviceName;
+            if (Encoding.UTF8.GetByteCount(trimmed) <= DeviceNameMaxBytes) return trimmed;
+            var builder = new StringBuilder();
+            int used = 0;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                int length = char.IsHighSurrogate(trimmed[i]) && i + 1 < trimmed.Length &&
+                             char.IsLowSurrogate(trimmed[i + 1]) ? 2 : 1;
+                string piece = trimmed.Substring(i, length);
+                int bytes = Encoding.UTF8.GetByteCount(piece);
+                if (used + bytes > DeviceNameMaxBytes) break;
+                builder.Append(piece);
+                used += bytes;
+                if (length == 2) i++;
+            }
+            string truncated = builder.ToString().Trim();
+            return truncated.Length == 0 ? DefaultDeviceName : truncated;
+        }
+
+        /// <summary>scan response 的 USPN Manufacturer Data：magic + UTF-8 设备名（最多 20 字节）。</summary>
+        public static byte[] CreateDeviceNamePayload(string raw)
+        {
+            byte[] nameBytes = Encoding.UTF8.GetBytes(NormalizeDeviceName(raw));
+            var payload = new byte[NameMagicBytes.Length + nameBytes.Length];
+            Buffer.BlockCopy(NameMagicBytes, 0, payload, 0, NameMagicBytes.Length);
+            Buffer.BlockCopy(nameBytes, 0, payload, NameMagicBytes.Length, nameBytes.Length);
+            return payload;
+        }
+
+        public static bool TryParseDeviceName(byte[] payload, out string deviceName)
+        {
+            deviceName = null;
+            if (payload == null || payload.Length <= NameMagicBytes.Length ||
+                payload.Length > NameMagicBytes.Length + DeviceNameMaxBytes)
+                return false;
+            for (int i = 0; i < NameMagicBytes.Length; i++)
+                if (payload[i] != NameMagicBytes[i])
+                    return false;
+            int count = payload.Length - NameMagicBytes.Length;
+            var bytes = new byte[count];
+            Buffer.BlockCopy(payload, NameMagicBytes.Length, bytes, 0, count);
+            string text;
+            try
+            {
+                var strict = new UTF8Encoding(false, true);
+                text = strict.GetString(bytes);
+                if (!FixedTimeEquals(bytes, strict.GetBytes(text))) return false;
+            }
+            catch
+            {
+                return false;
+            }
+            string trimmed = text.Trim();
+            if (trimmed.Length == 0) return false;
+            deviceName = trimmed;
+            return true;
+        }
 
         public static long SlotAt(long unixMs)
         {

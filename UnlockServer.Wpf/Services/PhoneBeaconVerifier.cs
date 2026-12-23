@@ -128,7 +128,9 @@ namespace UnlockServer.Services
         NotPhone,
         MatchedV2,
         MatchedLegacy,
-        /// <summary>含未认证/验证失败的 UnlockPhone 标记：忽略整个广播，不落到旧协议或原始随机地址。</summary>
+        /// <summary>合法形状的 USP2 但未绑定密钥：仅用于设备列表展示与点击配对，不能作为在场/解锁证据。</summary>
+        UnpairedV2,
+        /// <summary>含未认证/畸形 UnlockPhone 标记：忽略整个广播，不落到旧协议或原始随机地址。</summary>
         Ignored
     }
 
@@ -141,11 +143,16 @@ namespace UnlockServer.Services
         public PairedPhone Phone { get; set; }
         public bool IsUnlockPhone { get; set; }
         public bool UsedLegacy { get; set; }
+        /// <summary>本次 USP2 载荷副本；UnpairedV2 用于验证用户输入的配对码。</summary>
+        public byte[] Payload { get; set; }
+        /// <summary>来自 USPN scan response 的设备名，用于配对时保存手机设置的名称。</summary>
+        public string AdvertisedName { get; set; }
     }
 
     /// <summary>
-    /// 广播 Manufacturer Data 解析决策（纯逻辑）：仅 CompanyId 0xFFFF 且以 USP2 开头的载荷进入已验证 v2；
-    /// 未知密钥/篡改/过期 USP2 整体忽略且绝不降级到 USP1 或真实随机地址；同一广播出现任一合法 v2 即命中。
+    /// 广播 Manufacturer Data 解析决策（纯逻辑）：仅 CompanyId 0xFFFF 且以 USP2 开头的 22 字节载荷进入验证；
+    /// 未绑定/验证失败的 USP2 返回 UnpairedV2 仅用于列表配对，绝不作为在场/解锁证据也不降级到 USP1；
+    /// 畸形 USP2 整体忽略。USPN 载荷仅用于显示/保存设备名。
     /// USP1 仅在显式开启 AllowLegacyPhoneBeacon 时保留旧行为，否则忽略。
     /// </summary>
     public static class PhoneBeaconAdvertisementResolver
@@ -164,29 +171,37 @@ namespace UnlockServer.Services
             bool legacyMatched = false;
             string legacyAddress = null;
             string legacyName = null;
+            string advertisedName = null;
+            byte[] unpairedPayload = null;
+            PairedPhone matchedPhone = null;
+            uint matchedSlot = 0;
+            byte[] matchedPayload = null;
 
             foreach (var item in items)
             {
                 if (item == null || item.CompanyId != UnlockPhoneBeacon.CompanyId || item.Data == null)
                     continue;
                 var data = item.Data;
-                if (data.Length >= 4 &&
-                    data[0] == 0x55 && data[1] == 0x53 && data[2] == 0x50 && data[3] == 0x32)
+                if (advertisedName == null &&
+                    UnlockPhoneBeacon.TryParseDeviceName(data, out var parsedName))
+                {
+                    advertisedName = parsedName;
+                    continue;
+                }
+
+                if (LooksLikeUsp2Magic(data))
                 {
                     sawUsp2 = true;
-                    PairedPhone phone;
-                    uint slot;
-                    if (verifier != null && verifier.TryMatch(data, nowUnixMs, out phone, out slot))
+                    if (data.Length != UnlockPhoneBeacon.PayloadLength)
+                        continue; // 畸形 USP2；若同包/同地址无合法 v2 则最终忽略
+                    if (unpairedPayload == null)
+                        unpairedPayload = (byte[])data.Clone();
+                    if (matchedPhone == null && verifier != null &&
+                        verifier.TryMatch(data, nowUnixMs, out var phone, out var slot))
                     {
-                        return new PhoneBeaconResolution
-                        {
-                            Kind = PhoneBeaconResolutionKind.MatchedV2,
-                            Address = "phone:" + phone.KeyId,
-                            Name = phone.Label ?? "",
-                            Slot = slot,
-                            Phone = phone,
-                            IsUnlockPhone = true
-                        };
+                        matchedPhone = phone;
+                        matchedSlot = slot;
+                        matchedPayload = (byte[])data.Clone();
                     }
                     continue;
                 }
@@ -205,9 +220,40 @@ namespace UnlockServer.Services
                 }
             }
 
-            // 任一 USP2 验证失败（且无其它合法 v2）时整体忽略，禁止降级到旧协议或真实随机地址。
+            if (matchedPhone != null)
+            {
+                return new PhoneBeaconResolution
+                {
+                    Kind = PhoneBeaconResolutionKind.MatchedV2,
+                    Address = "phone:" + matchedPhone.KeyId,
+                    Name = string.IsNullOrEmpty(advertisedName)
+                        ? (matchedPhone.Label ?? UnlockPhoneBeacon.DefaultDeviceName)
+                        : advertisedName,
+                    Slot = matchedSlot,
+                    Phone = matchedPhone,
+                    IsUnlockPhone = true,
+                    Payload = matchedPayload,
+                    AdvertisedName = advertisedName
+                };
+            }
+
             if (sawUsp2)
+            {
+                if (unpairedPayload != null)
+                {
+                    return new PhoneBeaconResolution
+                    {
+                        Kind = PhoneBeaconResolutionKind.UnpairedV2,
+                        Name = string.IsNullOrEmpty(advertisedName)
+                            ? UnlockPhoneBeacon.DefaultDeviceName
+                            : advertisedName,
+                        IsUnlockPhone = true,
+                        Payload = unpairedPayload,
+                        AdvertisedName = advertisedName
+                    };
+                }
                 return new PhoneBeaconResolution { Kind = PhoneBeaconResolutionKind.Ignored };
+            }
 
             if (legacyMatched)
             {
@@ -225,6 +271,12 @@ namespace UnlockServer.Services
                 return new PhoneBeaconResolution { Kind = PhoneBeaconResolutionKind.Ignored };
 
             return notPhone;
+        }
+
+        private static bool LooksLikeUsp2Magic(byte[] data)
+        {
+            return data != null && data.Length >= 4 &&
+                   data[0] == 0x55 && data[1] == 0x53 && data[2] == 0x50 && data[3] == 0x32;
         }
     }
 }

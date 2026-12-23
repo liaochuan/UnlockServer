@@ -184,7 +184,7 @@ try {
     Assert-True ($null -ne $hashes -and $hashes.Count -eq $script:Allowlist.Count -and $hashes.ContainsKey('UnlockServer.exe')) `
         'Install-AssertSource accepts a valid portable stage with SHA256SUMS.txt' ("hashes=" + $hashes)
 
-    $realStage = Join-Path $root 'dist\UnlockServer-2.5.0.0-portable'
+    $realStage = Join-Path $root 'dist\UnlockServer-2.6.0.0-portable'
     if (Test-Path -LiteralPath $realStage -PathType Container) {
         $realHashes = $null
         try { $realHashes = Install-AssertSource -SourceDir $realStage } catch { }

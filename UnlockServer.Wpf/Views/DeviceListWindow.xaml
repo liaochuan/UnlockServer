@@ -80,7 +80,13 @@
                         <RadioButton Content="BLE" 
                                      Style="{StaticResource ModernRadioButtonStyle}"
                                      IsChecked="{Binding IsBLE}"
-                                     FontSize="11" Padding="8,6"/>
+                                     FontSize="11" Padding="8,6"
+                                     Margin="0,0,6,0"/>
+                        <RadioButton Content="解锁广播"
+                                     Style="{StaticResource ModernRadioButtonStyle}"
+                                     IsChecked="{Binding IsUnlockPhoneFilter}"
+                                     FontSize="11" Padding="8,6"
+                                     ToolTip="仅显示手机端发送的解锁广播设备"/>
                         
                         <Button Content="🔄" 
                                 Style="{StaticResource IconButtonStyle}"
@@ -162,43 +168,6 @@
                                 Padding="10,6" FontSize="11"/>
                     </Grid>
 
-                    <!-- 手机认证广播（USP2）配对入口：仅手输/粘贴 32 位十六进制配对码，不显示密钥 -->
-                    <Border Margin="0,10,0,0" Padding="8"
-                            Background="{StaticResource SurfaceBrush}"
-                            BorderBrush="{StaticResource BorderBrush}"
-                            BorderThickness="1" CornerRadius="6">
-                        <StackPanel>
-                            <TextBlock Text="配对手机认证广播（USP2）" FontSize="11" FontWeight="SemiBold"
-                                       Foreground="{StaticResource TextPrimaryBrush}"/>
-                            <Grid Margin="0,6,0,0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="6"/>
-                                    <ColumnDefinition Width="1.4*"/>
-                                    <ColumnDefinition Width="6"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                </Grid.ColumnDefinitions>
-                                <TextBox Grid.Column="0"
-                                         Text="{Binding PhonePairLabel, UpdateSourceTrigger=PropertyChanged}"
-                                         Style="{StaticResource ModernTextBoxStyle}"
-                                         ToolTip="设备名称，例如 我的手机"/>
-                                <PasswordBox Grid.Column="2" x:Name="PairPhoneCodeBox"
-                                             Style="{StaticResource ModernPasswordBoxStyle}"
-                                             PasswordChanged="PairPhoneCodeBox_PasswordChanged"
-                                             ToolTip="手机配对页显示的 32 位十六进制配对码（可含 - 或空格）"/>
-                                <Button Grid.Column="4" Content="配对并添加"
-                                        Style="{StaticResource PrimaryButtonStyle}"
-                                        Click="PairPhoneButton_Click"
-                                        Padding="10,6" FontSize="11"/>
-                            </Grid>
-                            <TextBlock Text="{Binding PairingStatusText}" FontSize="10"
-                                       Foreground="{StaticResource TextSecondaryBrush}"
-                                       TextWrapping="Wrap" Margin="0,5,0,0"/>
-                            <TextBlock Text="配对码仅用于本次配对，界面不显示密钥；移除该手机会同时删除配对密钥。"
-                                       FontSize="9" Foreground="{StaticResource TextDisabledBrush}"
-                                       TextWrapping="Wrap" Margin="0,3,0,0"/>
-                        </StackPanel>
-                    </Border>
                 </StackPanel>
             </Border>
             
@@ -231,10 +200,12 @@
                     </StackPanel>
                     
                     <!-- 设备列表 -->
-                    <ListBox ItemsSource="{Binding Devices}"
+                    <ListBox x:Name="DeviceListBox"
+                             ItemsSource="{Binding Devices}"
                              SelectedItem="{Binding SelectedDevice}"
                              Style="{StaticResource ModernListBoxStyle}"
                              Margin="6"
+                             SelectionChanged="DeviceListBox_SelectionChanged"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                              ScrollViewer.VerticalScrollBarVisibility="Auto">
                         <ListBox.ItemTemplate>
@@ -290,6 +261,13 @@
                                                     VerticalAlignment="Center"
                                                     Visibility="{Binding IsUnlockPhone, Converter={StaticResource BoolToVisibilityConverter}}">
                                                 <TextBlock Text="解锁广播" FontSize="9" Foreground="#12121A" FontWeight="SemiBold"/>
+                                            </Border>
+                                            <!-- 未配对解锁广播标签 -->
+                                            <Border Background="{StaticResource WarningBrush}"
+                                                    CornerRadius="3" Padding="4,1" Margin="6,0,0,0"
+                                                    VerticalAlignment="Center"
+                                                    Visibility="{Binding IsUnpairedPhoneBeacon, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                <TextBlock Text="待配对" FontSize="9" Foreground="#12121A" FontWeight="SemiBold"/>
                                             </Border>
                                         </StackPanel>
                                         <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
@@ -353,6 +331,35 @@
                         Style="{StaticResource PrimaryButtonStyle}"
                         Command="{Binding SelectCommand}"
                         Padding="0,10"/>
+            </Grid>
+
+            <!-- 点击未配对解锁广播设备后弹出的配对码对话框 -->
+            <Grid x:Name="PairingOverlay" Grid.RowSpan="4" Visibility="Collapsed" Background="#99000000">
+                <Border Width="340" Padding="18" CornerRadius="12"
+                        Background="{StaticResource BackgroundBrush}"
+                        BorderBrush="{StaticResource BorderBrush}" BorderThickness="1"
+                        HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <StackPanel>
+                        <TextBlock Text="配对解锁广播" FontSize="15" FontWeight="SemiBold"
+                                   Foreground="{StaticResource TextPrimaryBrush}"/>
+                        <TextBlock x:Name="PairingDeviceNameText" FontSize="12" Margin="0,8,0,0"
+                                   Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                        <TextBlock Text="请输入手机端「配对码」卡片显示或复制的 32 位十六进制配对码（可含 - 或空格）"
+                                   FontSize="10" Margin="0,8,0,0" TextWrapping="Wrap"
+                                   Foreground="{StaticResource TextDisabledBrush}"/>
+                        <PasswordBox x:Name="PairPhoneCodeBox" Margin="0,10,0,0"
+                                     Style="{StaticResource ModernPasswordBoxStyle}"
+                                     ToolTip="手机配对码（不显示明文）"/>
+                        <TextBlock x:Name="PairingErrorText" FontSize="10" Margin="0,8,0,0"
+                                   Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap"/>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+                            <Button Content="取消" Style="{StaticResource SecondaryButtonStyle}"
+                                    Click="CancelPairingButton_Click" Padding="14,6" Margin="0,0,8,0"/>
+                            <Button Content="确认配对" Style="{StaticResource PrimaryButtonStyle}"
+                                    Click="ConfirmPairingButton_Click" Padding="14,6"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
             </Grid>
         </Grid>
     </Border>
