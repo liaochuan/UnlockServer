@@ -1,36 +1,134 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Text;
 
 namespace UnlockServer
 {
     /// <summary>
-    /// 日志助手类
+    /// 日志助手类。日志目录/文件收紧为 SYSTEM/Administrators 独占；
+    /// 非管理员或受限环境下不崩溃，但向控制台/事件记录失败并保持最小可用（仅写入已存在且可写的路径）。
     /// </summary>
     public static class LogHelper
     {
         private static readonly object lockObj = new object();
         private static string logFilePath;
+        private static string logDirectory;
+        private static string attemptedDirectory;
+        private static string hardenedDirectory;
+        private static string attemptedFilePath;
+        private static bool directoryWarningReported;
         private static readonly int maxLogFileSizeInMB = 10;
         private static readonly int maxLogFileLines = 10000;
         private static int currentLineCount = 0;
 
         static LogHelper()
         {
-            string logDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Logs");
-            if (!Directory.Exists(logDir))
+            try
             {
-                Directory.CreateDirectory(logDir);
+                logDirectory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Logs");
+                logFilePath = Path.Combine(logDirectory, $"log_{DateTime.Now:yyyyMMdd}.txt");
+                EnsureLogDirectory();
+                TryRestrictLogFile(logFilePath);
+                InitializeLineCount();
             }
-            logFilePath = Path.Combine(logDir, $"log_{DateTime.Now:yyyyMMdd}.txt");
-            InitializeLineCount();
+            catch (Exception ex)
+            {
+                logFilePath = null;
+                ReportHardeningFailure("初始化日志失败: " + LogRedactor.ForException(ex));
+            }
+        }
+
+        private static void EnsureLogDirectory()
+        {
+            if (string.IsNullOrEmpty(logDirectory)) return;
+            if (string.Equals(attemptedDirectory, logDirectory, StringComparison.OrdinalIgnoreCase)) return;
+            attemptedDirectory = logDirectory;
+
+            try
+            {
+                Directory.CreateDirectory(logDirectory);
+            }
+            catch (Exception ex)
+            {
+                ReportHardeningFailure("创建日志目录失败: " + LogRedactor.ForException(ex));
+                return;
+            }
+
+            try
+            {
+                IpcSecurity.EnsureAdminOnlyDirectory(logDirectory);
+                hardenedDirectory = logDirectory;
+            }
+            catch (Exception ex)
+            {
+                ReportHardeningFailure("收紧日志目录为管理员独占失败（需以管理员运行）: " +
+                    LogRedactor.ForException(ex));
+            }
+        }
+
+        private static void TryRestrictLogFile(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            if (string.Equals(attemptedFilePath, path, StringComparison.OrdinalIgnoreCase)) return;
+            if (!File.Exists(path)) return;
+            attemptedFilePath = path;
+
+            if (!string.Equals(hardenedDirectory, logDirectory, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!directoryWarningReported)
+                {
+                    directoryWarningReported = true;
+                    ReportHardeningFailure("日志目录未收紧为管理员独占，跳过日志文件 ACL 收紧（需以管理员运行）: " + path);
+                }
+                return;
+            }
+
+            try
+            {
+                IpcSecurity.RestrictFileToAdmins(path);
+            }
+            catch (Exception ex)
+            {
+                ReportHardeningFailure("收紧日志文件为管理员独占失败（需以管理员运行）: " +
+                    LogRedactor.ForException(ex));
+            }
+        }
+
+        private static void TryRestrictBackupFile(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            if (!string.Equals(hardenedDirectory, logDirectory, StringComparison.OrdinalIgnoreCase)) return;
+            try
+            {
+                IpcSecurity.RestrictFileToAdmins(path);
+            }
+            catch (Exception ex)
+            {
+                ReportHardeningFailure("收紧日志备份为管理员独占失败（需以管理员运行）: " +
+                    LogRedactor.ForException(ex));
+            }
+        }
+
+        private static void EnsureLogFileExists()
+        {
+            if (File.Exists(logFilePath)) return;
+            using (File.Create(logFilePath)) { }
+            attemptedFilePath = null;
+        }
+
+        private static void ReportHardeningFailure(string message)
+        {
+            try { Console.WriteLine(message); } catch { }
+            try { Trace.WriteLine(message); } catch { }
+            try { EventLog.WriteEntry("Application", message, EventLogEntryType.Warning); } catch { }
         }
 
         private static void InitializeLineCount()
         {
             try
             {
-                if (File.Exists(logFilePath))
+                if (!string.IsNullOrEmpty(logFilePath) && File.Exists(logFilePath))
                 {
                     currentLineCount = File.ReadAllLines(logFilePath).Length;
                 }
@@ -68,7 +166,18 @@ namespace UnlockServer
             {
                 lock (lockObj)
                 {
-                    CheckAndRotateLogFile();
+                    if (string.IsNullOrEmpty(logFilePath)) return;
+                    EnsureLogDirectory();
+                    EnsureLogFileExists();
+                    TryRestrictLogFile(logFilePath);
+
+                    string rotatedBackup = CheckAndRotateLogFile();
+                    if (!string.IsNullOrEmpty(rotatedBackup))
+                    {
+                        TryRestrictBackupFile(rotatedBackup);
+                        EnsureLogFileExists();
+                        TryRestrictLogFile(logFilePath);
+                    }
 
                     using (StreamWriter sw = new StreamWriter(logFilePath, true, Encoding.UTF8))
                     {
@@ -80,11 +189,11 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"写入日志文件失败: {ex.Message}");
+                Console.WriteLine($"写入日志文件失败: {LogRedactor.ForException(ex)}");
             }
         }
 
-        private static void CheckAndRotateLogFile()
+        private static string CheckAndRotateLogFile()
         {
             try
             {
@@ -111,12 +220,14 @@ namespace UnlockServer
                     );
                     File.Move(logFilePath, backupPath);
                     currentLineCount = 0;
+                    attemptedFilePath = null;
+                    return backupPath;
                 }
             }
             catch
             {
             }
+            return null;
         }
     }
 }
-

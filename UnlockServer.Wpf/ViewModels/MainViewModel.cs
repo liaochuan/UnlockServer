@@ -16,6 +16,7 @@ namespace UnlockServer.ViewModels
     public class MainViewModel : ViewModelBase
     {
         private readonly ConfigService _configService;
+        private readonly PhoneKeyStore _phoneKeyStore = new PhoneKeyStore();
         private UnlockManager _unlockManager;
         private AppSettings _settings;
         private string _statusText = "就绪";
@@ -28,6 +29,13 @@ namespace UnlockServer.ViewModels
         private readonly DispatcherTimer _autoSaveTimer;
         private volatile int _monitorVersion;
         private bool _suspendAutoSave;
+        private bool _credentialSaveFailed;
+        private bool _credentialWarningShown;
+        private readonly PasswordInputState _passwordState;
+        private string _migrationNoticeText = "";
+        private bool _showMigrationSuccessNotice;
+        private bool _showMigrationFailureDialog;
+        private readonly PhoneKeyLoadNoticeState _phoneKeyNoticeState = new PhoneKeyLoadNoticeState();
 
         public ObservableCollection<BoundDevice> BoundDevices { get; } = new ObservableCollection<BoundDevice>();
 
@@ -44,7 +52,11 @@ namespace UnlockServer.ViewModels
         public AppSettings Settings
         {
             get => _settings;
-            set => SetProperty(ref _settings, value);
+            set
+            {
+                if (SetProperty(ref _settings, value))
+                    OnPropertyChanged(nameof(RemoteProtocolModeHint));
+            }
         }
 
         public string StatusText
@@ -107,7 +119,7 @@ namespace UnlockServer.ViewModels
             {
                 if (BoundDevices.Count == 0)
                     return "下一步：添加手机、手表或鼠标，靠近时解锁，离开时锁屏。";
-                if (!LocalUnlock.CanUnlock())
+                if (!IsLocalUnlockReady)
                     return "下一步：到「解锁」页填写 Windows 登录密码（不是 PIN），再点启用。";
                 if (!Settings.AutoLock && !Settings.AutoUnlock)
                     return "下一步：到「规则」页打开自动锁屏或自动解锁。";
@@ -123,7 +135,34 @@ namespace UnlockServer.ViewModels
             set => SetProperty(ref _localUnlockStatus, value);
         }
 
-        public bool IsLocalUnlockReady => LocalUnlock.CanUnlock();
+        public bool IsLocalUnlockReady =>
+            !_credentialSaveFailed && LocalUnlock.CanUnlock() &&
+            LocalUnlock.HasSavedCredentialFor(Settings != null ? Settings.Username : null);
+
+        public bool HasSavedPassword => _passwordState.HasSavedPassword;
+
+        public string PasswordStatusText => _passwordState.StatusText;
+
+        public string MigrationNoticeText => _migrationNoticeText;
+
+        public bool HasMigrationNotice => !string.IsNullOrEmpty(_migrationNoticeText);
+
+        public string PhoneKeyLoadNoticeText => _phoneKeyNoticeState.NoticeText;
+
+        public bool HasPhoneKeyLoadNotice => !string.IsNullOrEmpty(PhoneKeyLoadNoticeText);
+
+        private bool HasPendingPassword => _passwordState.HasPending;
+
+        public string RemoteProtocolModeHint
+        {
+            get
+            {
+                var mode = RemoteUnlockProtocol.ParseMode(Settings != null ? Settings.RemoteProtocolMode : null);
+                return mode == RemoteProtocolMode.V2
+                    ? "v2：必须校验服务端响应 nonce/ts/ok；仅在服务端已升级支持协议 v2 时使用。"
+                    : "legacy（默认）：兼容未升级服务端，仅按本地会话状态判定，不校验响应重放；建议升级服务端后切换 v2。";
+            }
+        }
 
         public bool CanUninstallLocalUnlock =>
             LocalUnlock.IsProviderRegistered() || LocalUnlock.HasSavedCredential();
@@ -146,6 +185,19 @@ namespace UnlockServer.ViewModels
         {
             _configService = ConfigService.Instance;
             _settings = _configService.LoadSettings();
+            _passwordState = new PasswordInputState(_settings.HasSavedPassword);
+            if (_configService.SecretMigrationSucceeded)
+            {
+                _showMigrationSuccessNotice = true;
+            }
+            else if (_configService.SecretMigrationFailed)
+            {
+                _migrationNoticeText = ConfigNotice.BuildMigrationFailureNotice(
+                    _configService.SecretMigrationMessage);
+                _showMigrationFailureDialog = true;
+                OnPropertyChanged(nameof(MigrationNoticeText));
+                OnPropertyChanged(nameof(HasMigrationNotice));
+            }
 
             if (string.IsNullOrEmpty(_settings.Username))
                 _settings.Username = Environment.UserName;
@@ -162,7 +214,8 @@ namespace UnlockServer.ViewModels
             _autoSaveTimer.Tick += (s, e) =>
             {
                 _autoSaveTimer.Stop();
-                PersistSettings(false);
+                // 普通属性自动保存绝不提交尚未确认的密码输入。
+                PersistSettings(false, false);
             };
             Settings.PropertyChanged += SettingsOnPropertyChanged;
 
@@ -182,49 +235,161 @@ namespace UnlockServer.ViewModels
             UninstallLocalUnlockCommand = new RelayCommand(UninstallLocalUnlock);
             TestUnlockCommand = new RelayCommand(TestUnlock, _ => CanTestUnlock);
 
+            BluetoothService.Shared.AllowLegacyPhoneBeacon = _settings.AllowLegacyPhoneBeacon;
+            ReloadPhoneKeysFromStore(false);
             RefreshLocalUnlockStatus();
             InitializeUnlockManager();
+        }
+
+        /// <summary>
+        /// 重载手机配对密钥并同步一次性/常驻 UI 警告状态；成功重载会清除失败提示，允许后续再次失败重新提示。
+        /// </summary>
+        private void ReloadPhoneKeysFromStore(bool showNoticeIfPending)
+        {
+            BluetoothService.Shared.ReloadPhoneKeys();
+            bool enteredFailure = _phoneKeyNoticeState.Update(BluetoothService.Shared.PhoneKeyLoadFailed);
+            OnPropertyChanged(nameof(PhoneKeyLoadNoticeText));
+            OnPropertyChanged(nameof(HasPhoneKeyLoadNotice));
+            if (showNoticeIfPending && enteredFailure)
+                ShowPendingPhoneKeyNotice();
+        }
+
+        private void ShowPendingPhoneKeyNotice()
+        {
+            string notice = _phoneKeyNoticeState.ConsumeNotice();
+            if (!string.IsNullOrEmpty(notice)) MessageDialog.ShowWarning(notice);
         }
 
         private void SettingsOnPropertyChanged(object sender, PropertyChangedEventArgs e)
         {
             if (_suspendAutoSave) return;
             if (e.PropertyName == nameof(AppSettings.Devices)) return;
+            if (e.PropertyName == nameof(AppSettings.RemoteProtocolMode))
+                OnPropertyChanged(nameof(RemoteProtocolModeHint));
             _autoSaveTimer.Stop();
             _autoSaveTimer.Start();
         }
 
-        private void PersistSettings(bool showError)
+        public void SetPendingPassword(string password)
         {
+            if (_passwordState.SetPending(password))
+                OnPropertyChanged(nameof(PasswordStatusText));
+        }
+
+        /// <summary>
+        /// 仅在显式操作（失焦/Enter/安装/测试）时提交密码，不随普通属性自动保存。
+        /// </summary>
+        public void CommitPendingPassword()
+        {
+            if (!HasPendingPassword) return;
+            PersistSettings(false, true);
+        }
+
+        private bool PersistSettings(bool showError, bool commitPassword = false)
+        {
+            RemoteSecrets stored = null;
+            RemoteSecrets secrets = null;
+            string savedPassword = null;
+            bool passwordProvided = commitPassword && HasPendingPassword;
             try
             {
                 _suspendAutoSave = true;
                 Settings.Devices = BoundDevices.ToList();
+
+                if (!_configService.TryLoadRemoteSecrets(out stored))
+                {
+                    LogHelper.WriteLine("保存设置已中止: 无法读取现有远程机密");
+                    if (passwordProvided)
+                    {
+                        _passwordState.MarkSaveFailed();
+                        OnPropertyChanged(nameof(PasswordStatusText));
+                    }
+                    if (showError) MessageDialog.ShowError("无法读取已保存的远程凭据，已停止保存。请管理员检查机密文件。");
+                    return false;
+                }
+
+                bool shouldSaveSecrets = passwordProvided || _passwordState.HasSavedPassword ||
+                    !string.IsNullOrEmpty(Settings.TlsSpkiPinSha256 ?? "") ||
+                    !string.IsNullOrEmpty(stored.TlsSpkiPinSha256 ?? "") ||
+                    (!string.IsNullOrEmpty(stored.ServerUsername ?? "") &&
+                     !string.Equals(stored.ServerUsername, Settings.Username ?? "", StringComparison.Ordinal));
+                if (shouldSaveSecrets)
+                {
+                    secrets = new RemoteSecrets
+                    {
+                        ServerUsername = Settings.Username ?? "",
+                        ServerPassword = passwordProvided ? _passwordState.PendingPassword : (stored.ServerPassword ?? ""),
+                        TlsSpkiPinSha256 = Settings.TlsSpkiPinSha256 ?? ""
+                    };
+                    savedPassword = passwordProvided ? secrets.ServerPassword : null;
+
+                    if (!_configService.SaveRemoteSecrets(secrets))
+                    {
+                        if (passwordProvided)
+                        {
+                            _passwordState.MarkSaveFailed();
+                            OnPropertyChanged(nameof(PasswordStatusText));
+                        }
+                        if (showError) MessageDialog.ShowError("保存远程凭据失败");
+                        return false;
+                    }
+                }
+
                 if (!_configService.SaveSettings(Settings))
                 {
                     if (showError) MessageDialog.ShowError("保存失败");
-                    return;
+                    return false;
+                }
+                BluetoothService.Shared.AllowLegacyPhoneBeacon = Settings.AllowLegacyPhoneBeacon;
+                ReloadPhoneKeysFromStore(showError);
+
+                if (passwordProvided)
+                {
+                    _passwordState.MarkSaved();
+                    OnPropertyChanged(nameof(HasSavedPassword));
+                    OnPropertyChanged(nameof(PasswordStatusText));
                 }
 
                 WanClient.reloadConfig();
-                if (Settings.UseLocalUnlock &&
+                if (savedPassword != null && Settings.UseLocalUnlock &&
                     !string.IsNullOrEmpty(Settings.Username) &&
-                    !string.IsNullOrEmpty(Settings.Password))
+                    !string.IsNullOrEmpty(savedPassword))
                 {
-                    LocalUnlock.SaveCredential(Settings.Username, Settings.Password);
+                    var credentialSaved = LocalUnlock.SaveCredential(Settings.Username, savedPassword);
+                    _credentialSaveFailed = !credentialSaved;
+                    if (!credentialSaved)
+                    {
+                        LogHelper.WriteLine("本机解锁凭据未保存，需要管理员权限或受信任的数据目录");
+                        if (!_credentialWarningShown)
+                        {
+                            _credentialWarningShown = true;
+                            ToastService.Show("本机解锁凭据未保存，请以管理员身份重新填写 Windows 密码");
+                        }
+                        if (showError)
+                            MessageDialog.ShowWarning("设置已保存，但本机解锁凭据未能保存，请以管理员身份重新填写 Windows 密码。");
+                    }
+                    else
+                    {
+                        _credentialWarningShown = false;
+                    }
                 }
 
                 ApplySettingsToManager();
                 RefreshLocalUnlockStatus();
                 RefreshSetupHint();
+                return true;
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"保存设置失败: {ex.Message}");
+                LogHelper.WriteLine($"保存设置失败: {ex.GetType().Name}");
                 if (showError) MessageDialog.ShowError("保存配置发生错误");
+                return false;
             }
             finally
             {
+                stored = null;
+                secrets = null;
+                savedPassword = null;
                 _suspendAutoSave = false;
             }
         }
@@ -233,7 +398,11 @@ namespace UnlockServer.ViewModels
         {
             try
             {
-                _configService.SaveSettings(Settings);
+                if (!PersistSettings(false, true))
+                {
+                    MessageDialog.ShowWarning("保存远程配置失败，无法测试连接");
+                    return;
+                }
                 WanClient.reloadConfig();
                 if (WanClient.TestServer(out var message))
                     MessageDialog.ShowSuccess(message);
@@ -242,7 +411,7 @@ namespace UnlockServer.ViewModels
             }
             catch (Exception ex)
             {
-                MessageDialog.ShowError("测试连接失败: " + ex.Message);
+                MessageDialog.ShowError("测试连接失败: " + ex.GetType().Name);
             }
         }
 
@@ -250,19 +419,38 @@ namespace UnlockServer.ViewModels
         {
             try
             {
-                if (string.IsNullOrEmpty(Settings.Username) || string.IsNullOrEmpty(Settings.Password))
+                if (string.IsNullOrEmpty(Settings.Username) || (!HasPendingPassword && !_passwordState.HasSavedPassword))
                 {
                     MessageDialog.ShowWarning("请先填写 Windows 用户名和密码，再安装本机解锁。");
                     return;
                 }
 
-                PersistSettings(false);
-                LocalUnlock.SaveCredential(Settings.Username, Settings.Password);
+                if (!PersistSettings(false, true))
+                {
+                    MessageDialog.ShowError("保存配置失败，未安装本机解锁。");
+                    return;
+                }
+                RemoteSecrets remoteSecrets;
+                string secretPassword = _configService.TryLoadRemoteSecrets(out remoteSecrets)
+                    ? (remoteSecrets.ServerPassword ?? "")
+                    : "";
+                remoteSecrets = null;
+                if (string.IsNullOrEmpty(secretPassword))
+                {
+                    MessageDialog.ShowWarning("未找到已保存的 Windows 密码，请重新填写后再安装本机解锁。");
+                    return;
+                }
+                var saved = LocalUnlock.SaveCredential(Settings.Username, secretPassword);
+                secretPassword = null;
+                _credentialSaveFailed = !saved;
 
                 if (LocalUnlock.IsProviderRegistered())
                 {
                     RefreshLocalUnlockStatus();
-                    MessageDialog.ShowSuccess("本机解锁凭据已更新。");
+                    if (saved)
+                        MessageDialog.ShowSuccess("本机解锁凭据已更新。");
+                    else
+                        MessageDialog.ShowWarning("保存本机解锁凭据失败。请以管理员身份重新运行本程序并填写 Windows 密码。");
                     return;
                 }
 
@@ -271,8 +459,14 @@ namespace UnlockServer.ViewModels
 
                 if (LocalUnlock.RelaunchElevatedToInstall())
                 {
+                    var credentialReady = LocalUnlock.HasSavedCredential() &&
+                        LocalUnlock.HasSavedCredentialFor(Settings.Username);
+                    _credentialSaveFailed = !credentialReady;
                     RefreshLocalUnlockStatus();
-                    MessageDialog.ShowSuccess("本机解锁已启用。之后靠近绑定设备即可自动解锁，无需远程服务。");
+                    if (credentialReady)
+                        MessageDialog.ShowSuccess("本机解锁已启用。之后靠近绑定设备即可自动解锁，无需远程服务。");
+                    else
+                        MessageDialog.ShowWarning("本机解锁组件已安装，但凭据尚未保存或与当前账户不匹配。请以管理员身份重新运行本程序并填写 Windows 密码。");
                 }
                 else
                 {
@@ -301,6 +495,7 @@ namespace UnlockServer.ViewModels
 
                 var ok = LocalUnlock.RelaunchElevatedToUninstall();
                 Settings.UseLocalUnlock = false;
+                _credentialSaveFailed = false;
                 PersistSettings(false);
                 RefreshLocalUnlockStatus();
 
@@ -322,10 +517,32 @@ namespace UnlockServer.ViewModels
                 if (!MessageDialog.ShowConfirm("将会锁屏，然后约 5 秒后自动解锁。若解锁失败，请用密码或 PIN 手动登录。是否继续？"))
                     return;
 
-                if (!string.IsNullOrEmpty(Settings.Username) && !string.IsNullOrEmpty(Settings.Password))
+                if (!string.IsNullOrEmpty(Settings.Username) && (HasPendingPassword || _passwordState.HasSavedPassword))
                 {
-                    PersistSettings(false);
-                    LocalUnlock.SaveCredential(Settings.Username, Settings.Password);
+                    PersistSettings(false, true);
+                    RemoteSecrets remoteSecrets;
+                    string secretPassword = _configService.TryLoadRemoteSecrets(out remoteSecrets)
+                        ? (remoteSecrets.ServerPassword ?? "")
+                        : "";
+                    remoteSecrets = null;
+                    if (string.IsNullOrEmpty(secretPassword) ||
+                        !LocalUnlock.SaveCredential(Settings.Username, secretPassword))
+                    {
+                        secretPassword = null;
+                        _credentialSaveFailed = true;
+                        LogHelper.WriteLine("解锁测试前保存本机解锁凭据失败，继续使用现有凭据");
+                        if (!LocalUnlock.HasSavedCredentialFor(Settings.Username))
+                        {
+                            RefreshLocalUnlockStatus();
+                            MessageDialog.ShowWarning("本机解锁凭据未能保存，请以管理员身份重新填写 Windows 密码后再测试。");
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        secretPassword = null;
+                        _credentialSaveFailed = false;
+                    }
                     RefreshLocalUnlockStatus();
                 }
 
@@ -394,7 +611,8 @@ namespace UnlockServer.ViewModels
             if (e.PropertyName != nameof(BoundDevice.Enabled) &&
                 e.PropertyName != nameof(BoundDevice.MaintainConnection)) return;
             Settings.Devices = BoundDevices.ToList();
-            _configService.SaveSettings(Settings);
+            if (!_configService.SaveSettings(Settings))
+                MessageDialog.ShowWarning("保存设备设置失败，请管理员检查配置权限后重试。");
             SyncBoundDevicesToManager(false);
         }
 
@@ -402,15 +620,51 @@ namespace UnlockServer.ViewModels
         {
             var device = parameter as BoundDevice;
             if (device == null) return;
+            bool isPhone = BoundDevice.IsPhoneLogicalAddress(device.Address);
+            string confirm = "移除设备「" + device.DisplayName + "」？" +
+                (isPhone ? "将同时删除已保存的手机配对密钥，之后该手机无法再通过认证广播解锁。" : "");
+            if (!MessageDialog.ShowConfirm(confirm)) return;
+
+            if (isPhone)
+            {
+                string keyId = BoundDevice.GetPhoneKeyId(device.Address);
+                try
+                {
+                    if (!string.IsNullOrEmpty(keyId))
+                        _phoneKeyStore.Remove(keyId);
+                }
+                catch (Exception ex)
+                {
+                    LogHelper.WriteLine("移除手机配对密钥失败: " + ex.GetType().Name);
+                    MessageDialog.ShowWarning("移除设备失败：无法更新手机配对密钥库，请管理员检查后重试。");
+                    return;
+                }
+                finally
+                {
+                    ReloadPhoneKeysFromStore(false);
+                }
+            }
+
             BoundDevices.Remove(device);
             Settings.Devices = BoundDevices.ToList();
-            _configService.SaveSettings(Settings);
+            if (!_configService.SaveSettings(Settings))
+                MessageDialog.ShowWarning("移除设备后保存设备列表失败，请管理员检查配置权限后重试。");
+            ReloadPhoneKeysFromStore(false);
             SyncBoundDevicesToManager(false);
         }
 
         public void AddBoundDevice(string address, int bluetoothType)
         {
-            var mac = BluetoothDiscover.NormalizeAddress(address);
+            // 设备列表可能返回 "名称[phone:<KeyId>]"：逻辑地址保持原样，不做 MAC 规范化。
+            string rawAddress = address ?? "";
+            var bracketStart = rawAddress.LastIndexOf('[');
+            var bracketEnd = rawAddress.LastIndexOf(']');
+            string inner = bracketStart >= 0 && bracketEnd > bracketStart
+                ? rawAddress.Substring(bracketStart + 1, bracketEnd - bracketStart - 1)
+                : rawAddress;
+            var mac = BoundDevice.IsPhoneLogicalAddress(inner)
+                ? inner.Trim()
+                : BluetoothDiscover.NormalizeAddress(address);
             if (string.IsNullOrEmpty(mac)) return;
 
             var name = address ?? "";
@@ -437,7 +691,8 @@ namespace UnlockServer.ViewModels
             }
 
             Settings.Devices = BoundDevices.ToList();
-            _configService.SaveSettings(Settings);
+            if (!_configService.SaveSettings(Settings))
+                MessageDialog.ShowWarning("保存设备列表失败，请管理员检查配置权限后重试。");
             SyncBoundDevicesToManager(true);
             if (!IsMonitoring)
                 StartMonitoring();
@@ -451,14 +706,76 @@ namespace UnlockServer.ViewModels
                 ToastService.Show("已添加设备，正在监控。");
         }
 
+        /// <summary>
+        /// 配对成功后新增或更新逻辑地址 phone:&lt;KeyId&gt; 的绑定设备，不显示密钥，保持连接始终关闭。
+        /// </summary>
+        public void AddOrUpdatePhoneDevice(BoundDevice paired)
+        {
+            if (paired == null || !BoundDevice.IsPhoneLogicalAddress(paired.Address))
+                throw new ArgumentException("手机配对设备地址必须为 phone:<KeyId>", nameof(paired));
+            string address = paired.Address.Trim();
+            string name = (paired.Name ?? "").Trim();
+            var existing = BoundDevices.FirstOrDefault(d =>
+                string.Equals(d.NormalizedAddress, address, StringComparison.OrdinalIgnoreCase));
+            BoundDevice added = null;
+            string originalName = null;
+            int originalType = 0;
+            bool originalEnabled = false;
+            bool originalMaintained = false;
+            if (existing != null)
+            {
+                originalName = existing.Name;
+                originalType = existing.BluetoothType;
+                originalEnabled = existing.Enabled;
+                originalMaintained = existing.MaintainConnection;
+                existing.Name = name;
+                existing.BluetoothType = 2;
+                existing.Enabled = true;
+                existing.MaintainConnection = false;
+            }
+            else
+            {
+                added = new BoundDevice
+                {
+                    Name = name,
+                    Address = address,
+                    BluetoothType = 2,
+                    Enabled = true,
+                    MaintainConnection = false
+                };
+                BoundDevices.Add(added);
+            }
+
+            Settings.Devices = BoundDevices.ToList();
+            if (!_configService.SaveSettings(Settings))
+            {
+                // 设备持久化失败时撤销本次内存变更，避免与已回滚的密钥形成孤立设备。
+                if (added != null)
+                    BoundDevices.Remove(added);
+                else if (existing != null)
+                {
+                    existing.Name = originalName;
+                    existing.BluetoothType = originalType;
+                    existing.Enabled = originalEnabled;
+                    existing.MaintainConnection = originalMaintained;
+                }
+                Settings.Devices = BoundDevices.ToList();
+                throw new InvalidOperationException("保存设备列表失败");
+            }
+            BluetoothService.Shared.AllowLegacyPhoneBeacon = Settings.AllowLegacyPhoneBeacon;
+            ReloadPhoneKeysFromStore(false);
+            SyncBoundDevicesToManager(false);
+            if (!IsMonitoring) StartMonitoring();
+            RefreshSetupHint();
+        }
+
         private void LockScreen(object parameter)
         {
             try
             {
                 if (_unlockManager?.sessionSwitchClass != null)
                 {
-                    _unlockManager.sessionSwitchClass.dolocking = true;
-                    _unlockManager.sessionSwitchClass.isLockBySoft = true;
+                    _unlockManager.sessionSwitchClass.MarkSoftwareLockIssued();
                 }
                 _unlockManager?.MarkSoftwareLock();
                 WanClient.LockPc();
@@ -466,7 +783,7 @@ namespace UnlockServer.ViewModels
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"锁屏失败: {ex.Message}");
+                LogHelper.WriteLine($"锁屏失败: {LogRedactor.ForException(ex)}");
             }
         }
 
@@ -501,6 +818,18 @@ namespace UnlockServer.ViewModels
 
         public void Initialize()
         {
+            if (_showMigrationSuccessNotice)
+            {
+                _showMigrationSuccessNotice = false;
+                MessageDialog.ShowSuccess(ConfigNotice.BuildMigrationSuccessNotice(
+                    _configService.SecretMigrationMessage));
+            }
+            if (_showMigrationFailureDialog)
+            {
+                _showMigrationFailureDialog = false;
+                MessageDialog.ShowWarning(MigrationNoticeText);
+            }
+            ShowPendingPhoneKeyNotice();
             if (BoundDevices.Count > 0)
                 StartMonitoring();
             else
@@ -534,7 +863,8 @@ namespace UnlockServer.ViewModels
                     lockOnlyWhenIdle = Settings.LockOnlyWhenIdle,
                     idleLockSeconds = Settings.IdleLockSeconds,
                     requireAllDevices = Settings.RequireAllDevices,
-                    useLocalUnlock = Settings.UseLocalUnlock
+                    useLocalUnlock = Settings.UseLocalUnlock,
+                    allowRemoteFallback = Settings.AllowRemoteFallback
                 };
                 _unlockManager.SetBoundDevices(BoundDevices);
                 _unlockManager.UpdategRssi = UpdateRssiDisplay;
@@ -543,7 +873,7 @@ namespace UnlockServer.ViewModels
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"初始化解锁管理器失败: {ex.Message}");
+                LogHelper.WriteLine($"初始化解锁管理器失败: {LogRedactor.ForException(ex)}");
             }
         }
 
@@ -562,7 +892,7 @@ namespace UnlockServer.ViewModels
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"启动监控失败: {ex.Message}");
+                LogHelper.WriteLine($"启动监控失败: {LogRedactor.ForException(ex)}");
                 MessageDialog.ShowError("启动蓝牙监控失败，可能没有蓝牙硬件或者不兼容！");
             }
         }
@@ -580,7 +910,7 @@ namespace UnlockServer.ViewModels
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"停止监控失败: {ex.Message}");
+                LogHelper.WriteLine($"停止监控失败: {LogRedactor.ForException(ex)}");
             }
         }
 
@@ -626,6 +956,8 @@ namespace UnlockServer.ViewModels
 
         private void ApplySettingsToManager()
         {
+            BluetoothService.Shared.AllowLegacyPhoneBeacon = Settings.AllowLegacyPhoneBeacon;
+            ReloadPhoneKeysFromStore(false);
             if (_unlockManager == null) return;
             _unlockManager.ApplyRuntimeSettings(
                 Settings.RssiThreshold,
@@ -642,13 +974,17 @@ namespace UnlockServer.ViewModels
                 Settings.UseLocalUnlock,
                 Settings.LockOnlyWhenIdle,
                 Settings.IdleLockSeconds,
-                Settings.LockWhenSeen);
+                Settings.LockWhenSeen,
+                Settings.AllowRemoteFallback);
             SyncBoundDevicesToManager(false);
         }
 
         private void RefreshLocalUnlockStatus()
         {
-            LocalUnlockStatus = LocalUnlock.StatusText();
+            if (LocalUnlock.IsAdministrator()) LocalUnlock.MigrateLegacyCredentialIfNeeded();
+            LocalUnlockStatus = _credentialSaveFailed
+                ? "本机解锁凭据未保存，请以管理员身份重新填写 Windows 密码"
+                : LocalUnlock.StatusText(Settings != null ? Settings.Username : null);
             OnPropertyChanged(nameof(IsLocalUnlockReady));
             OnPropertyChanged(nameof(CanUninstallLocalUnlock));
             OnPropertyChanged(nameof(CanTestUnlock));

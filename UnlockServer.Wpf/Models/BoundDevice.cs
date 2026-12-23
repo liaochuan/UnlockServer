@@ -31,8 +31,25 @@ namespace UnlockServer.Models
         public string Address
         {
             get => _address;
-            set => SetProperty(ref _address, value);
+            set
+            {
+                if (SetProperty(ref _address, value))
+                {
+                    OnPropertyChanged(nameof(PhoneKeyId));
+                    OnPropertyChanged(nameof(IsPhoneBeacon));
+                    OnPropertyChanged(nameof(SupportsMaintainConnection));
+                    OnPropertyChanged(nameof(NormalizedAddress));
+                }
+            }
         }
+
+        /// <summary>phone:&lt;KeyId&gt; 逻辑地址中的 KeyId（非 phone: 地址返回空）；仅用于本地匹配，不用于广播。</summary>
+        public string PhoneKeyId => GetPhoneKeyId(Address);
+
+        public bool IsPhoneBeacon => IsPhoneLogicalAddress(Address);
+
+        public bool SupportsMaintainConnection =>
+            BluetoothType != 1 && !IsNonConnectablePhoneAddress(Address);
 
         [DataMember]
         public int BluetoothType
@@ -41,7 +58,10 @@ namespace UnlockServer.Models
             set
             {
                 if (SetProperty(ref _bluetoothType, value))
+                {
                     OnPropertyChanged(nameof(TypeLabel));
+                    OnPropertyChanged(nameof(SupportsMaintainConnection));
+                }
             }
         }
 
@@ -90,6 +110,36 @@ namespace UnlockServer.Models
 
         public string RssiDisplay => Rssi > -100 ? $"{Rssi} dBm" : "--";
 
-        public string NormalizedAddress => BluetoothDiscover.NormalizeAddress(Address) ?? Address;
+        /// <summary>phone:&lt;KeyId&gt; 是逻辑地址，不做 MAC 大写/拼接规范化。</summary>
+        public string NormalizedAddress => IsPhoneLogicalAddress(Address)
+            ? Address
+            : (BluetoothDiscover.NormalizeAddress(Address) ?? Address);
+
+        public static bool IsPhoneLogicalAddress(string address)
+        {
+            return !string.IsNullOrWhiteSpace(address) &&
+                   address.TrimStart().StartsWith("phone:", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static string GetPhoneKeyId(string address)
+        {
+            if (!IsPhoneLogicalAddress(address)) return null;
+            string trimmed = address.TrimStart();
+            return trimmed.Substring("phone:".Length).Trim();
+        }
+
+        /// <summary>旧版 USP1 固定虚拟地址前缀（02:55:4C），仅作稳定标识，不是真实可连接 MAC。</summary>
+        public static bool IsLegacyVirtualPhoneAddress(string address)
+        {
+            if (string.IsNullOrWhiteSpace(address)) return false;
+            string normalized = address.Trim().Replace('-', ':').ToUpperInvariant();
+            return normalized.StartsWith("02:55:4C", StringComparison.Ordinal);
+        }
+
+        /// <summary>逻辑/虚拟手机地址不能用于 GATT 连接或保持连接。</summary>
+        public static bool IsNonConnectablePhoneAddress(string address)
+        {
+            return IsPhoneLogicalAddress(address) || IsLegacyVirtualPhoneAddress(address);
+        }
     }
 }

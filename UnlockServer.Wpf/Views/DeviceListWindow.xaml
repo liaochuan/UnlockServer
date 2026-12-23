@@ -6,7 +6,7 @@
         xmlns:converters="clr-namespace:UnlockServer.Converters"
         mc:Ignorable="d"
         Title="搜索蓝牙设备" 
-        Height="640" Width="460" 
+        Height="720" Width="460"
         WindowStartupLocation="CenterOwner"
         Background="Transparent"
         AllowsTransparency="True"
@@ -161,6 +161,44 @@
                                 Command="{Binding UseManualAddressCommand}"
                                 Padding="10,6" FontSize="11"/>
                     </Grid>
+
+                    <!-- 手机认证广播（USP2）配对入口：仅手输/粘贴 32 位十六进制配对码，不显示密钥 -->
+                    <Border Margin="0,10,0,0" Padding="8"
+                            Background="{StaticResource SurfaceBrush}"
+                            BorderBrush="{StaticResource BorderBrush}"
+                            BorderThickness="1" CornerRadius="6">
+                        <StackPanel>
+                            <TextBlock Text="配对手机认证广播（USP2）" FontSize="11" FontWeight="SemiBold"
+                                       Foreground="{StaticResource TextPrimaryBrush}"/>
+                            <Grid Margin="0,6,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="6"/>
+                                    <ColumnDefinition Width="1.4*"/>
+                                    <ColumnDefinition Width="6"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox Grid.Column="0"
+                                         Text="{Binding PhonePairLabel, UpdateSourceTrigger=PropertyChanged}"
+                                         Style="{StaticResource ModernTextBoxStyle}"
+                                         ToolTip="设备名称，例如 我的手机"/>
+                                <PasswordBox Grid.Column="2" x:Name="PairPhoneCodeBox"
+                                             Style="{StaticResource ModernPasswordBoxStyle}"
+                                             PasswordChanged="PairPhoneCodeBox_PasswordChanged"
+                                             ToolTip="手机配对页显示的 32 位十六进制配对码（可含 - 或空格）"/>
+                                <Button Grid.Column="4" Content="配对并添加"
+                                        Style="{StaticResource PrimaryButtonStyle}"
+                                        Click="PairPhoneButton_Click"
+                                        Padding="10,6" FontSize="11"/>
+                            </Grid>
+                            <TextBlock Text="{Binding PairingStatusText}" FontSize="10"
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       TextWrapping="Wrap" Margin="0,5,0,0"/>
+                            <TextBlock Text="配对码仅用于本次配对，界面不显示密钥；移除该手机会同时删除配对密钥。"
+                                       FontSize="9" Foreground="{StaticResource TextDisabledBrush}"
+                                       TextWrapping="Wrap" Margin="0,3,0,0"/>
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
             </Border>
             

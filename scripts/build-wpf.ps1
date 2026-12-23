@@ -7,16 +7,64 @@ $ProgressPreference = 'SilentlyContinue'
 $root = Split-Path $PSScriptRoot -Parent
 $packages = Join-Path $root 'packages'
 
+# Pinned SHA-256 hashes of official NuGet .nupkg files (retrieved from nuget.org on 2026-12-22).
+# InTheHand.Net.Bluetooth 4.0.30:
+#   https://api.nuget.org/v3-flatcontainer/inthehand.net.bluetooth/4.0.30/inthehand.net.bluetooth.4.0.30.nupkg
+# Microsoft.Net.Compilers.Toolset 4.12.0 (fallback compiler toolset):
+#   https://api.nuget.org/v3-flatcontainer/microsoft.net.compilers.toolset/4.12.0/microsoft.net.compilers.toolset.4.12.0.nupkg
+$pinnedHashes = @{
+    'InTheHand.Net.Bluetooth|4.0.30' = 'C65662DC12DE66AD50BC4E27BC79F1C39C7C33C6F69C2873DC8E80393CF09702'
+    'Microsoft.Net.Compilers.Toolset|4.12.0' = 'FE24EF31A6FFCB7C49383D2FD362763DEE291AD9B9D98CC0C19EF80203B99EBC'
+}
+
+function Get-Sha256Hex([string]$Path) {
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToUpperInvariant()
+}
+
 function Restore-Package([string]$id, [string]$version) {
+    $key = "$id|$version"
+    if (!$pinnedHashes.ContainsKey($key)) {
+        throw "No pinned SHA-256 for NuGet package $id $version."
+    }
+    $expected = $pinnedHashes[$key]
     $destination = Join-Path $packages "$id.$version"
-    if (!(Test-Path $destination)) {
-        New-Item -ItemType Directory -Force $packages | Out-Null
-        $zip = Join-Path ([IO.Path]::GetTempPath()) ("$id-" + [guid]::NewGuid() + '.zip')
+    $packageCache = Join-Path $packages '_nupkgs'
+    $nupkg = Join-Path $packageCache "$id.$version.nupkg"
+    New-Item -ItemType Directory -Force $packageCache | Out-Null
+
+    # Verify the cached .nupkg on every run. A corrupted cached package fails instead of being trusted.
+    if (Test-Path -LiteralPath $nupkg -PathType Leaf) {
+        $actual = Get-Sha256Hex $nupkg
+        if ($actual -ne $expected) {
+            Remove-Item -LiteralPath $nupkg -Force -ErrorAction SilentlyContinue
+            throw "SHA-256 mismatch for cached NuGet package $id $version. Expected $expected, got $actual. The corrupted cache file was removed."
+        }
+    } else {
+        $temp = Join-Path ([IO.Path]::GetTempPath()) ("$id-" + [guid]::NewGuid() + '.nupkg')
         try {
             $lower = $id.ToLowerInvariant()
-            Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$lower/$version/$lower.$version.nupkg" -OutFile $zip -UseBasicParsing
-            Expand-Archive $zip $destination
-        } finally { Remove-Item $zip -ErrorAction SilentlyContinue }
+            Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$lower/$version/$lower.$version.nupkg" -OutFile $temp -UseBasicParsing
+            $actual = Get-Sha256Hex $temp
+            if ($actual -ne $expected) {
+                throw "SHA-256 mismatch for downloaded NuGet package $id $version. Expected $expected, got $actual."
+            }
+            Move-Item -LiteralPath $temp -Destination $nupkg -Force
+        } finally {
+            Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Re-extract from the verified .nupkg every time instead of trusting a mutable extraction folder.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $extractTemp = Join-Path $packages (".extract-$id-$version-" + [guid]::NewGuid())
+    try {
+        [IO.Compression.ZipFile]::ExtractToDirectory($nupkg, $extractTemp)
+        if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Recurse -Force }
+        Move-Item -LiteralPath $extractTemp -Destination $destination
+    } finally {
+        if (Test-Path -LiteralPath $extractTemp) {
+            Remove-Item -LiteralPath $extractTemp -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
     return $destination
 }

@@ -12,16 +12,33 @@
 
 - 新增 `AGENTS.md`，记录个人 fork 的分支、构建、README 维护、敏感数据与同步上游约定。
 - README 顶部新增本声明块和修改点清单。
-- 新增 `scripts/package-portable.ps1`：构建 Release + Provider，输出 `dist\UnlockServer-<版本>-portable.zip` 便携包（内含 `使用说明.txt`）。
+- 新增 `scripts/package-portable.ps1`：构建 Release + Provider，或 `-SkipBuild` 使用已有输出，只按显式白名单复制运行文件（`UnlockServer.exe`、`UnlockServer.exe.config`、`UnlockServer.Provider.dll`、`InTheHand.Net.Bluetooth.dll`、`Interop.TaskScheduler.dll`、`System.Runtime.WindowsRuntime.dll`、`Windows.winmd`）并生成 UTF-8 BOM 的 `使用说明.txt`（要求安装到 `C:\Program Files\UnlockServer` 或管理员独占目录，删除 SmartScreen「仍要运行」引导，改为未知发布者/签名异常时停止并向发布者确认；说明更新需重新以管理员运行安装/启用并重启 Windows，配置/日志由管理员管理且包内不含旧凭据迁移明文）与 `SHA256SUMS.txt`（`<hash>  <相对路径>`），不包含 `devices.json`、`unlockserver.ini`、`local.cred`、`*.log`、`Logs/`、`*.pdb`、`*.xml` 等任何未在白名单的目录/文件；打包后严格校验 stage 与 zip 条目集合及哈希，输出 zip SHA-256。新增 `scripts/verify-artifacts.ps1` 校验 zip 或目录的允许文件集合与 `SHA256SUMS.txt`（多余/缺失/篡改返回非 0）及 `tests/package-artifacts.test.ps1` 负向夹具测试。`scripts/build-wpf.ps1` 对 `InTheHand.Net.Bluetooth 4.0.30` 与 fallback 编译器 `Microsoft.Net.Compilers.Toolset 4.12.0` 固定官方 NuGet 包 SHA-256，缓存和下载均校验，不匹配时删除损坏/临时文件并失败，提取目录每次从已校验包重建。当前构建与便携包未做 Authenticode 代码签名（由后续安装/签名策略预留，暂以管理员独占目录 ACL 与哈希清单为基线）。
 - 蓝牙在场判定不再等同「广播新鲜度」：静默只在 BLE 30 秒 / 经典蓝牙 20 秒后才算离开，期间不会误锁屏；RSSI 新鲜窗口仍由「信号丢失超时」控制，用于显示与解锁。
 - 设备卡片新增「保持连接」（仅 BLE，默认关闭）：用 `GattSession.MaintainConnection` 维持 GATT 链路，断开即视为离开；手环同时只能连一个设备，开启后手机 App 可能断开。
 - 锁屏支持按 Enter 直接解锁：后台在锁屏且信号新鲜时写 8 秒有效的在场标记，凭据提供程序据此放行人工提交，省去等待倒计时或点击解锁文字；磁贴提供独立「解锁」提交按钮，按 Enter 或点击按钮都会提交，在场标记不再触发 `SetSelected` 自动登录（避免偶发只显示「登录」按钮的界面），自动解锁的合成划屏在检测到用户输入时会跳过。
-- 本机解锁的 IPC 文件增加属主校验：只接受 SYSTEM、Administrators 或当前登录用户写入的 `unlock.*` 请求，防止同机其他用户伪造解锁指令。
-- 安装本机解锁时收紧 `C:\ProgramData\UnlockServer` 权限：`Users` 只能新建文件，不能改写/改名/删除他人文件；`local.cred` 不再对其他用户可读。更新后需以管理员重新「启用本机解锁」一次才会生效，可用 `scripts/verify-ipc-acl.ps1` 检查。
-- 新增 Android `UnlockPhone` 广播兼容：`BluetoothService` 识别 Manufacturer Data（Company ID `0xFFFF`，载荷 `USP1` + 6 字节虚拟地址）后，用固定虚拟地址和 `UnlockPhone-XXXX` 名称参与在场判定与绑定，解决 Android BLE 广播随机地址无法稳定绑定的问题；新增 `UnlockPhoneAdvertisement` 解析器及回归测试。Android 工程在仓库同级目录 `../UnlockPhone`，该功能需真机与 Windows 实机联合验证。
-- 设备列表优化：UnlockPhone 广播设备（解析载荷后显式标记，不凭地址前缀推断）固定置顶并显示「解锁广播」徽标；支持用虚拟地址后缀、`UnlockPhone-XXXX` 或中文名「解锁广播」搜索，搜索提示补充手机广播说明，避免被附近大量 BLE 设备淹没。
+- 本机解锁 IPC 与凭据改为管理员独占：`C:\ProgramData\UnlockServer` 及其中 `unlock.*`、`local.cred`、`cred.entropy`、`provider.log` 使用受保护的仅 SYSTEM/Administrators DACL（`provider.log` 也不再给 Users/Authenticated Users/Everyone 只读 ACE，普通用户不可读写）；Provider 校验文件与所在目录不是重解析点、属主为 SYSTEM/Administrators、DACL 只有 SYSTEM/Administrators 的 Allow ACE；`scripts/verify-ipc-acl.ps1` 可检查目录、文件、属主、DACL 与重解析点。旧版宽松目录/文件（含带 AU 只读 ACE 的旧 `provider.log`）会在管理员重新「启用本机解锁」或 Provider 打开日志时收紧，不可信旧文件按不跟随重解析点的方式清理。
+- 本机解锁 IPC 请求改为 `<ticks>|<32 位随机 nonce>`，结果按本次 nonce 匹配；锁屏凭据提供程序只接受可信的请求/在场/凭据文件，否则 fail closed 拒绝提交。
+- `local.cred` 使用 DPAPI（LocalMachine）+ 32 字节随机附加熵 `cred.entropy` 加密；写入采用两步移动（先写 `local.cred.tmp`，旧 `local.cred` 移到 `.prev` 后再移入新文件），替换失败会恢复旧凭据，中断残留的 `.prev` 在下次保存或管理员启动时恢复，并非单次原子替换；保存时校验配置的 Windows 账户 SID，界面会在凭据未保存或与当前账户不匹配时提示重新填写；旧版无熵凭据在管理员启动时自动迁移，失败则要求重新保存。
+- 解锁事件 `Global\UnlockServer.UnlockPulse` 的 DACL 收紧为仅 SYSTEM/Administrators；旧版宽松事件在打开时会被收紧。
+- 人工锁定不再有启动后 90 秒首次宽限：只有程序主动发出且在 5 秒内被锁屏事件确认的软件锁才可由自动解锁处理，启动后任意时刻的人工 Win+L 都不会被自动解开。
+- 未验证（需管理员/实机/外部依赖）：真实管理员会话运行 `scripts\verify-ipc-acl.ps1` 的通过路径、真实管理员下 DPAPI 加密/解密与首次 INI 迁移、真实 `Program Files`/`ProgramData` 配置/日志/机密 ACL 收紧与管理员诊断收集、重启 Windows 后 LogonUI 重新加载新 Provider、实机人工 Win+L 不被自动解开及程序软件锁屏可自动解锁、真实远程服务端 TLS/legacy/v2 联调（服务端升级为外部依赖）、WPF 界面手工操作（pin/协议/回退/密码状态/迁移提示/布局）；相关逻辑已由回归/夹具测试覆盖，未执行实机步骤前不代表通过。手机认证广播（C5 清单）与 D3 低风险项（`BootReceiver` 开机/更新/时间变化广播送达、锁屏通知私有通道、Android 13+ 剪贴板敏感标记、64 条规则 UI）同样未执行真机/管理员验证：真实管理员下 `phone-keys.dat` / `phone-keys.entropy` 的 DPAPI 与 ACL、WPF 手工配对输入/错误/重复/移除二次确认与标签显示、Android 真机配对码显示隐藏与 Keystore、真机 BLE 广播每 5 秒时间片变化/RSSI/三档唤醒/蓝牙重开/时间段外停广播、抓取载荷在 `slot±2` 后重放及错误密钥/篡改 tag 忽略、旧版 APK v1 默认不触发及显式 `AllowLegacyPhoneBeacon=1` 可识别并警告后恢复默认；主动中继无法通过功能测试证明安全，仅保留残余风险说明。D3 真机项未执行前不代表通过。
+- UnlockPhone 手机认证广播迁移到 `USP2` 时间片 HMAC（Android `UnlockPhone` 同步实现，旧 `USP1` 默认拒绝）：`BluetoothService` 只对 Company ID `0xFFFF` 的 Manufacturer Data 走纯解析器 `PhoneBeaconAdvertisementResolver`；`USP2` 载荷为 22 字节（`USP2` + 4 字节大端 `slot` + 4 字节 `rotatingId` + 10 字节 `tag`，`slot = floor(unixMs / 5000) mod 2^32`，每 5 秒切换），按已配对密钥验证当前时间片 `[-1, 0, +1]`，成功后映射为用户填写的设备标签与逻辑地址 `phone:<KeyId>` 参与现有 RSSI/在场/锁定逻辑；错误密钥、篡改 `tag`、时间片 `±2` 及未绑定密钥的 `USP2` 整体忽略，不当作任何在场信号，也不降级到 `USP1` 或真实随机地址。
+  - 设备列表新增「配对手机认证广播（USP2）」入口（名称 + 32 位十六进制配对码手输/粘贴，不显示密钥）；配对密钥单独保存在管理员独占的 DPAPI + 附加熵文件 `C:\ProgramData\UnlockServer\phone-keys.dat` / `phone-keys.entropy`（与 `secrets.dat` 分离、原子替换与 `.prev` 恢复，损坏/不可信 fail closed，启动/重载失败时界面提示管理员修复密钥库权限/完整性后重新配对，成功重载后清除提示；配对保存设备列表失败会回滚本次新增密钥并允许同一配对码重试）。配对密钥（16 字节）与配对码不写入 `devices.json`、日志、通知或界面；`KeyId = lowercase_hex(SHA-256("UnlockPhone-v2-key" || key)[0..7])` 仅本地使用，不出现在广播，`devices.json` 只保存用户标签与逻辑地址 `phone:<KeyId>`（日志对 KeyId 脱敏，不记录密钥）；移除设备时二次确认并同步删除密钥，之后该手机不再能通过认证广播解锁。
+  - `AllowLegacyPhoneBeacon`（`setting.allowlegacyphonebeacon`，默认 `0`/`false`）默认拒绝旧版未认证 `USP1` 固定虚拟地址广播；仅可在管理员高级 INI 配置临时开启，开启或使用 legacy 时日志警告一次（不安全：可被伪造/重放，且无物理距离保证），配对完成后应关闭；即使开启 legacy，验证失败的 `USP2` 仍整体忽略，不降级到 `USP1` 或真实随机地址。`phone:` 逻辑地址与旧版虚拟地址（`02:55:4C`）不参与 MAC 规范化及 GATT/保持连接。物理距离与实时中继无法由单向广播彻底消除，仍应依赖 Windows 登录密码。
+  - 两端回归测试锁定同一组固定测试向量（Android `PhoneBeaconProtocolTest` 与 Windows `USP2` 回归场景）：`key = 000102030405060708090A0B0C0D0E0F`、`KeyId = 918ef2367d1ea6d9`、slot 1000 载荷 `55535032000003e85261261cac553d50a9771a91bdeb`、slot 1001 载荷 `55535032000003e9be9ba1233f24d244f1c734f6c718`；并覆盖 `USP1` 默认拒绝、`USP2` 正常解析为 `phone:<KeyId>`/标签、旧设备及畸形载荷不误报。Android 工程在仓库同级目录 `../UnlockPhone`，该功能需真机与 Windows 实机联合验证。
+- 设备列表优化：配对后的手机设备（验证通过后显式标记 `IsUnlockPhone`，不凭名称或地址前缀推断）固定置顶并显示「解锁广播」徽标，列表显示用户填写的标签；支持按标签、逻辑地址或中文名「解锁广播」搜索（旧版 `UnlockPhone-XXXX` / `02:55:4C` 仅在显式开启 legacy 时出现，默认禁用），搜索提示以配对入口为主，避免被附近大量 BLE 设备淹没。
+- 远程解锁协议 v2（nonce/ts 响应校验）客户端模式与规范 [`UnlockServer/docs/remote-unlock-protocol-v2.md`](UnlockServer/docs/remote-unlock-protocol-v2.md)：新增 `setting.protocolmode` 配置（`legacy`/`v2`，默认 `legacy`）及界面选项。`legacy` 兼容未升级服务端，TLS 严格校验仍生效，保留本地会话未锁判定并明确记录「legacy 判定」日志，不冒充已修复响应重放；`v2` 发送随机 nonce/ts 请求并要求服务端回显同一 nonce 与当前 ts（±120 秒）、`ok` 为布尔值，校验失败不降级且绝不参考本地会话状态。服务端升级与联调为外部依赖、未在本仓库实施也未验证；建议服务端升级后切换为 `v2`。
+- 远程解锁传输加固：TLS 1.2 默认严格校验系统信任链与主机名（SNI 使用实际服务器主机名）；可选在「解锁」页填写 64 位十六进制 SHA-256 SPKI pin（保存在管理员加密存储；配置后校验证书 SPKI 且仍校验证书有效期，自签证书可仅凭 pin 通过，不再要求证书链/主机名匹配）；请求改用 JSON 序列化（`DataContractJsonSerializer`，上限 8192 字节），响应读取上限 4096 字节、连接超时 5 秒、总超时 10 秒，超时/超限/非法 UTF-8 一律按失败处理；日志不记录响应内容或凭据；远程服务区新增可选 pin 输入框与不发送凭据的「测试远程服务」TLS 测试。
+- 默认关闭「本机解锁失败自动回退远程」（`setting.remotefallback` 默认 `0`）：远程解锁功能保留，本机解锁未启用/不可用时仍可使用远程；仅在本机解锁失败且设置中显式开启（`1`）时才回退远程；按会话寻址的锁屏点击即使开启回退也不会调用远程。界面新增对应开关。
+- 远程凭据改为 DPAPI 加密存储：新增 `SecretStore`，用 Windows DPAPI（LocalMachine）+ 32 字节随机附加熵将远程用户名、密码和 TLS pin 保存到 `C:\ProgramData\UnlockServer\secrets.dat` / `secrets.entropy`（目录与文件仅 SYSTEM/Administrators 可访问）；`unlockserver.ini` 不再写入 `setting.base/us/pd/tlsspki` 等旧 AES 密文/凭据，旧 AES-ECB 兼容解密仅用于迁移旧 `setting.base/us/pd/tlsspki`，旧加密的 `ip/pt/address` 转为明文保留；WPF 项目删除 `AESUtil`。管理员启动时自动迁移并清理旧键，迁移失败/部分写入失败尽量保留原 INI 并在界面提示，需管理员检查机密文件权限后重试或重新保存密码。
+- 远程/本机密码输入与保存行为：密码框不回填已保存密码，仅显示状态文字（未保存 / 尚未保存 / 已保存 / 保存失败）；输入只在内存暂存，仅在失焦、按 Enter 或点击安装/测试等显式操作时保存，普通设置自动保存不会写入密码；保存失败保留输入并提示重试；读取损坏或不可信机密文件时停止保存且不覆盖（fail closed）。
+- 日志与配置权限收紧：应用 `Logs` 目录及日志文件、`unlockserver.ini`、`devices.json`、远程机密、本机凭据与 `provider.log` 均收紧为仅 SYSTEM/Administrators 的受保护 DACL；启动时与保存时自动收紧属主可信的旧文件，不可信属主/重解析点跳过并记录；日志对账号固定掩码、MAC/手机 KeyId 脱敏，异常只记录类型/安全错误码而不输出 Message/堆栈；旧版本遗留日志可能尚未脱敏且不会自动删除。
+- 诊断与 ACL 脚本：`scripts\collect-unlock-diagnostics.ps1` 需管理员权限运行（非管理员退出码 2），不收集原始 INI/JSON/机密/凭据内容，只收集元数据/状态、脱敏日志与 ACL 信息（不删除旧日志）；`scripts\verify-ipc-acl.ps1` 支持 `-InstallDirectory` 与 `-ExtraPaths` 检查配置/日志文件及目录属主、受保护 DACL 与重解析点；新增 `scripts\test-ipc-acl.ps1` 提供 12 个无需管理员的负向夹具用例。
+- 新增可信安装与安装校验脚本：`scripts\install-local.ps1` 需管理员权限，只接受 D1 便携包 allowlist 文件与可选 `SHA256SUMS.txt` 校验，拒绝 `devices.json`/`unlockserver.ini`/`*.log`/凭据等文件；安装目录必须位于受信任安装根下的专用子目录（拒绝等于 `Program Files`/`Windows` 根以及 `System32`、`SysWOW64`、`Common Files` 等共享系统目录）且不可被普通用户写入，目录 ACL 收紧为受保护 `SYSTEM/Administrators FullControl` + `Users ReadAndExecute`；目标已有配置/设备/密钥/日志仅收紧为仅 `SYSTEM/Administrators` 且不覆盖内容，不向目标复制配置/设备/日志；源文件先复制到安装目录内管理员独占暂存目录并按预检/清单基线校验全部 SHA-256，再经目标临时文件校验后替换程序文件（失败清理暂存/临时文件与本次新建目标文件，不直接从用户可写源目录复制到目标）；输出重新启用本机解锁、重启 Windows、运行校验脚本的步骤（`-PreserveExistingConfig` 显式声明保留已有配置，默认同样保留）。`scripts\verify-install-acl.ps1` 入口要求管理员权限（非管理员退出 2），并检查安装目录位于受信任根下的专用子目录（同样拒绝根目录/共享系统目录）、目录 ACL 不含普通用户写权限、必需文件存在且非重解析点、`unlockserver.ini`/`devices.json`/`phone-keys.dat`/`Logs` 仅管理员可读写、计划任务 `UnlockServer`（若存在）Action 与 Provider 注册表 `InprocServer32` 路径位于安装目录且不在用户可写目录；任何一项失败退出 1，权限不足提示管理员运行（退出 2）；任务查询权限/异常与“确实不存在”区分处理（不把查询错误当成不存在），路径存在性使用显式属性查询而非静默 `File.Exists`/`Directory.Exists`；`-DataDir` 可指定密钥数据目录（默认 `%ProgramData%\UnlockServer`）。`tests\install-acl.test.ps1` 提供 71 个无需管理员的源校验/暂存/ACL/路径/任务 mock/负向夹具用例。`LocalUnlock` 移除源码树 Provider 开发回退，`FindProviderDll` 只返回程序 `BaseDirectory` 下的 `UnlockServer.Provider.dll`；从可写目录运行时跳过自动安装/更新 Provider 并记录原因；仅当源 DLL 位于 `BaseDirectory`、通过 `IpcSecurity.IsTrustedAdminFile`（管理员属主、无普通用户写权限）且位于受信任安装根、非重解析点，并且 SHA-256 与目标 DLL 不同（不再比较时间戳）时才提权更新；`RunElevatedInstall` 复制前复验源文件与目标目录 ACL/重解析点、优先用 `WinVerifyTrust` 校验 Authenticode 签名（已签名但校验失败拒绝；未签名发布以目录 ACL + SHA-256 哈希基线继续并明确记录，不冒充“已签名”），复制后校验哈希并收紧目标 ACL 后再注册。开机自启任务只接受位于受信任安装目录内的当前进程路径，不把任务指向临时/用户可写目录。
 
-> 构建状态：已验证（2026-12-03）。使用 VS Build Tools 2026（v143 14.44.35207）构建 Release + Provider 成功，生成 `dist\UnlockServer-2.4.1.0-portable.zip`；Provider 协议测试通过。
+> 构建状态：已验证（2026-12-03）。使用 VS Build Tools 2026（v143 14.44.35207）构建 Release + Provider 成功，生成 `dist\UnlockServer-2.4.1.0-portable.zip`；Provider 协议测试通过。2026-12-22 安全修复 A 子计划：回归 66/66 PASS，WPF Debug 构建、WPF Release + Provider 构建、Provider 测试工程编译 PASS；管理员会话的 Provider 运行时协议测试、`scripts/verify-ipc-acl.ps1` 通过路径及真机锁屏步骤未执行（未验证）。2026-12-22 安全修复 B 子计划：回归 105/105 PASS，WPF Debug 构建、WPF Release + Provider 构建 PASS，ACL 负向夹具 12/12 PASS，诊断脚本非管理员按预期退出码 2，`scripts/test-provider-protocol.ps1` 非管理员按预期被拒、`scripts/verify-ipc-acl.ps1` 正向通过路径在非管理员会话被拒（退出码 2）；真实管理员 DPAPI/ACL/迁移、管理员诊断收集、真实远程服务端 TLS/legacy/v2 联调及 WPF 手工 UI 操作未执行（未验证）。2026-12-22 安全修复 C 子计划（BLE v2）：回归 125/125 PASS（含 `USP1` 默认拒绝、`USP2` 正常解析、旧设备不误报及固定向量），C4 WPF Debug 构建 PASS，C5 WPF Release + Provider 构建 PASS，ACL 负向夹具 12/12 PASS；`scripts/test-provider-protocol.ps1` 非管理员按预期被拒（exit 1）、`scripts/verify-ipc-acl.ps1` 正向路径在非管理员会话被拒（exit 2）；Android `UnlockPhone` 63 个 JVM 单测、`assembleDebug`、`lintDebug` 通过（未执行 `package.ps1 -Clean`：无签名/ABI/打包改动，release APK 未重建）；真机配对/BLE 时间片/重放/legacy 开关/管理员 DPAPI/ACL 与 WPF 手工 UI 未执行（未验证）。2026-12-22 安全修复 D1 子计划（打包白名单/依赖哈希/产物清单）：`scripts/build-wpf.ps1 -Configuration Release -WithProvider` 构建 PASS；`scripts/package-portable.ps1 -Configuration Release -SkipBuild` 与 `scripts/verify-artifacts.ps1` 校验 PASS（zip 共 9 项：7 个白名单运行文件 + `使用说明.txt` + `SHA256SUMS.txt`，无 `devices.json`/`unlockserver.ini`/`local.cred`/日志/`Logs/`/`*.pdb`/`*.xml`）；`tests/package-artifacts.test.ps1` 12/12 PASS（有效 zip/目录、篡改 zipped 文件、额外/缺失 zip 条目、`SHA256SUMS.txt` 不匹配、目录篡改/额外/缺失文件）；NuGet 缓存损坏与下载哈希不匹配均在临时夹具中按预期失败并清除损坏/临时文件（未修改仓库脚本）；真实管理员安装/Program Files 运行、Provider 实机步骤与 Authenticode 代码签名未执行（未验证）。2026-12-22 安全修复 D2 子计划（可信安装脚本/Provider 自动安装约束/安装 ACL 与任务验证，含 review round 1 修复）：回归 127/127 PASS（新增 Provider 源路径信任与哈希比较场景），WPF Debug 构建、WPF Release + Provider 构建 PASS，`tests\install-acl.test.ps1` 71/71 PASS（有效/缺文件/禁止文件/清单篡改/畸形清单/多余文件/子目录/重解析源目录、受信任路径/根目录与共享系统目录拒绝、暂存哈希校验/篡改/复制失败与清理 helper、ACL 规则、非管理员安装拒绝且不写目标、verify-install-acl 非管理员入口退出 2、core 不可信安装目录/配置日志非管理员独占/重解析点退出 1、任务查询权限/ObjectNotFound/通用异常/返回 Action 的 mock 区分）；当前 Medium 会话运行 `scripts\verify-install-acl.ps1` 按入口管理员前置检查退出 2；管理员 core 夹具退出 1 证明仍可捕获 `unlockserver.ini`/`devices.json`/`Logs` 继承 Users 只读且 DACL 未受保护（132 项问题）；真实管理员运行 `install-local.ps1`、Program Files/ProgramData ACL 收紧、计划任务/Provider 注册 runtime 联调与重启 LogonUI、Authenticode 签名均未执行（未验证）。2026-12-22 安全修复 D3 子计划（Android 低风险加固）：`BootReceiver` 改为 `android:exported="false"`（保留受保护广播 action 与白名单），新增 `copySensitiveText` 剪贴板 helper（API 33+ 设置 `EXTRA_IS_SENSITIVE`，当前无调用入口、配对码不提供复制），通知改用 `broadcast_status_v2` 私有通道（`VISIBILITY_PRIVATE`）并删除旧公开通道，时间段规则上限 64（编解码与 UI 一致，不静默丢弃新增）并优化 `nextBoundaryMillis` 候选边界计算（保持左闭右开/并集/跨午夜/全天/DST 语义）；Android `UnlockPhone` JVM 单测 70/70 PASS（`ScheduleEngineTest` 26、`SettingsCodecTest` 6 等 7 个测试类），`assembleDebug`、`lintDebug` 通过（0 error、4 条既有 warning）；真机开机/时间变化 Receiver、锁屏通知、剪贴板敏感标记与 64 条规则 UI 未验证。2026-12-22 安全修复 D4 最终验证（非管理员 Medium 会话）：回归 127/127 PASS，WPF Release + Provider 构建 PASS，便携包与 `verify-artifacts.ps1` 校验 PASS（9 项），`tests\package-artifacts.test.ps1` 12/12 PASS，`tests\install-acl.test.ps1` 71/71 PASS，`scripts\test-ipc-acl.ps1` 12/12 负向夹具 PASS，`verify-install-acl.ps1`/`verify-ipc-acl.ps1`/`test-provider-protocol.ps1`/`collect-unlock-diagnostics.ps1` 在非管理员会话分别按预期退出 2/2/1/2；Android 70 个 JVM 单测、`assembleDebug`、`lintDebug` 通过（`package.ps1 -Clean` 未执行：无签名/ABI/打包改动，release 包未重建）；`test-windows-service.ps1` 因基线已有的 `WindowsServiceSmoke` 反射 `Upsert` 参数个数不匹配而失败（非本次修改引入，smoke 其余场景未验证）。完整分项结果、暂缓/接受项与未验证清单见 [`UnlockServer/docs/security-remediation-status.md`](UnlockServer/docs/security-remediation-status.md)。
+
+> **2026-12-23 v2.5.0.0 发布包**：安全加固版已重新构建，`dist\UnlockServer-2.5.0.0-portable.zip`（1,819,015 字节，SHA256 `4CE4963C1CAE8ABAF640B51C953FAB7C7F0BC269D53D9281FE53A3A060458A55`）；程序集版本 `2.5.0.0`。与 `UnlockPhone` v1.1.0（`USP2`）配套；旧 `UnlockPhone-XXXX` / 虚拟地址广播默认拒绝，仅管理员可在 INI 显式开启 `allowlegacyphonebeacon=1` 临时兼容。
 
 用附近的蓝牙设备自动锁定 / 解锁 Windows 的小工具。
 
@@ -36,17 +53,37 @@ Issue 整理与处理说明见 [`docs/issues.md`](docs/issues.md)。
 | 方式 | 作用 |
 |------|------|
 | **本机解锁（推荐）** | 安装凭据提供程序后，靠近绑定设备即可自动解锁，**不需要** FileManagerService。 |
-| **远程解锁服务（备用）** | `FileManagerService.exe` / `remoteUnlock`（默认 `127.0.0.1:2084`），本机解锁不可用时回退。 |
+| **远程解锁服务（备用）** | `FileManagerService.exe` / `remoteUnlock`（默认 `127.0.0.1:2084`），本机解锁未启用/不可用时使用；本机解锁失败后默认不回退远程，需在设置中显式开启。 |
 
 **只锁屏**可以不装任何解锁组件，锁屏走系统 `LockWorkStation`。
 
+> 远程解锁协议说明：默认 `protocolmode=legacy` 用于兼容尚未升级的服务端，仅按本地会话状态判定并记录「legacy 判定」日志，不能防止响应重放/伪造；协议 v2 要求服务端回显同一 nonce 并校验 ts（±120 秒）与 ok，需先升级远程服务端，详见 [`UnlockServer/docs/remote-unlock-protocol-v2.md`](UnlockServer/docs/remote-unlock-protocol-v2.md)。
+
+> 远程解锁安全说明：
+> - 传输：TLS 1.2 默认严格校验系统信任链与主机名（SNI 使用实际服务器主机名）；可在「解锁」页填写 64 位十六进制 SHA-256 SPKI pin（保存在管理员加密存储，旧版 INI 的 `setting.tlsspki` 随迁移转入；配置后校验证书 SPKI 与有效期，自签证书可仅凭 pin 通过，不再要求证书链/主机名匹配）。请求使用 JSON 序列化（上限 8192 字节），响应上限 4096 字节，连接超时 5 秒 / 总超时 10 秒；TLS/超时/超限/编码失败均按失败处理。
+> - 回退：`setting.remotefallback` 默认 `0`（关闭），本机解锁失败不会自动改走远程；勾选「本机解锁失败时自动回退远程」或设为 `1` 才开启。本机解锁未启用/不可用时仍可使用已配置的远程解锁。
+> - 凭据：远程用户名、密码和 TLS pin 使用 DPAPI（LocalMachine）+ 随机附加熵保存在仅管理员可访问的 `C:\ProgramData\UnlockServer\secrets.dat` / `secrets.entropy`；`unlockserver.ini` 不再保存旧 AES 密文或明文凭据。
+
 推荐步骤：
 
-1. 在「解锁」页填写当前 Windows 用户名和密码，点「启用本机解锁」（需管理员权限一次）。
-2. 在「设备」页添加一台或多台蓝牙设备（手机、手表等）。默认任一设备靠近即可解锁；也可勾选「需要全部设备都在附近」。
-3. 在「规则」页打开自动锁定 / 自动解锁，保存。
+1. 在「解锁」页填写要解锁的 Windows 账户用户名和密码（不是 PIN；建议写成 `域或计算机名\用户名`，用其他管理员账户提权时请填写实际要解锁的账户），点「启用本机解锁」（需管理员权限一次；凭据需要管理员权限才能写入并校验目标账户 SID）。密码框不会回填已保存的密码，只显示「未保存 / 尚未保存 / 已保存 / 保存失败」状态；输入后按 Enter、移出输入框或点击按钮等显式操作才会保存，普通设置自动保存不会写入密码。
+2. 手机配对（`UnlockPhone` 认证广播）：升级顺序必须是**先更新电脑端到包含 `USP2` 支持的版本，再更新/安装手机端 `UnlockPhone` 并配对**。手机打开「解锁广播」→「配对码」→「显示配对码」；电脑端进入「设备」页，在「配对手机认证广播（USP2）」输入设备名称（之后设备列表显示此标签并带「解锁广播」徽标）和 32 位配对码（可含 `-`/空格，输入框不显示密钥）→「配对并添加」。保存后设备列表应出现你填写的标签，再扫描确认 RSSI 正常更新；配对只需一次。
+   - 配对码就是密钥：不要拍照、复制或发给他人；同一台手机可对多台电脑复用同一配对码，同一台电脑对同一配对码重复配对会提示「该配对码已存在（KeyId 已配对）」；格式错误的配对码会提示「配对码应为 32 位十六进制（可含 - 分隔）」。
+   - 手机端「重新生成」经二次确认后旧配对码立即失效，需在电脑端移除旧设备并用新码重新配对；电脑端「移除设备」经二次确认后会同步删除该手机配对密钥。
+   - `USP2` 载荷为 22 字节时间片 HMAC（Company ID `0xFFFF`，`USP2` + 4 字节大端 `slot` + 4 字节 `rotatingId` + 10 字节 `tag`，每 5 秒切换一次），Windows 仅按已配对密钥验证当前时间片前后各 1 个时间片（`[-1, +1]`）；两端时钟需大致同步（偏差应在约 1 个时间片 ≈5 秒内），捕获到的过期载荷最多约 10 秒后失效。逻辑地址 `phone:<KeyId>` 仅本地识别，不是可连接 MAC，不要勾选「保持连接」。
+   - 旧版 `USP1` 固定虚拟地址（`02:55:4C`）广播默认拒绝。仅在必须临时兼容旧版手机端时，可由管理员编辑 `unlockserver.ini` 的 `[setting]` 下 `allowlegacyphonebeacon=1` 并重启程序（不推荐；旧协议未认证，可被伪造/重放，且无物理距离保证），配对完成后应改回 `0` 并重启；即使开启该开关，验证失败的 `USP2` 仍整体忽略，不降级到 `USP1` 或真实随机地址。
+   - 残余中继风险：单向广播与 HMAC 只能限制过期重放/伪造并避免固定 ID 长期追踪，不能防止实时中继或证明物理距离，RSSI 也可被攻击者控制；请保留 Windows 登录密码，不要把自动解锁当作唯一安全防线。
+3. 在「设备」页添加一台或多台蓝牙设备（手机、手表等）。默认任一设备靠近即可解锁；也可勾选「需要全部设备都在附近」。
+4. 在「规则」页打开自动锁定 / 自动解锁，保存。
 
-> 更新到包含权限收紧的版本后，需要以管理员重新点一次「启用本机解锁」，再重启 Windows 让 LogonUI 重新加载组件；否则旧的宽权限 ACL 仍然有效。
+> **升级与权限收紧**：更新到包含权限收紧/DPAPI 迁移的版本后，请以管理员身份启动一次程序并重新点一次「启用本机解锁」：
+> - 请将程序安装/解压到管理员独占目录（如 `C:\Program Files\UnlockServer`），不要放在桌面、下载目录、D 盘等普通用户可写目录运行；更新时重新以管理员身份运行安装/启用步骤，并重启 Windows 让 LogonUI 加载新 Provider。当前程序未做 Authenticode 代码签名，出现未知发布者或签名异常提示请停止运行并向发布者确认。
+> - 旧版 `UnlockPhone`（v1 `USP1`）升级时：先升级电脑端，再升级手机端并重新配对；旧版 `UnlockPhone-XXXX` / `02:55:4C` 绑定不会收到 v2 广播，应在 v2 手机配对完成后从设备列表移除或停用（否则在「需要全部设备都在附近」模式下会阻止解锁）。
+> - 旧版 `local.cred` 会自动迁移到附加熵格式；迁移失败或凭据与当前账户不匹配时请重新填写 Windows 密码。
+> - 旧版 `unlockserver.ini` 中的 `setting.base/us/pd/tlsspki`（旧 AES 密文/凭据）会自动迁移到 `C:\ProgramData\UnlockServer\secrets.dat` / `secrets.entropy` 并清理旧键（旧加密的 `ip/pt/address` 转为明文保留）。迁移失败或仅部分写入时界面会提示并尽量保留原 INI；请确认以管理员运行、检查机密文件权限后重试，必要时重新填写并保存远程密码。迁移完成前不要删除原 INI。
+> - 重启 Windows 让 LogonUI 重新加载组件；否则旧的宽权限 ACL 或旧 Provider 仍然有效。
+> - 配置、设备列表、机密、本机凭据、Provider 日志和应用日志均收紧为仅 SYSTEM/Administrators 可读；旧版本遗留日志可能尚未脱敏且不会自动删除，请管理员自行评估归档或清理。
+> - 可用管理员 PowerShell 运行 `scripts\verify-ipc-acl.ps1` 检查 IPC 目录与文件权限；加 `-InstallDirectory <安装目录>` 可同时检查 `unlockserver.ini`、`devices.json` 与 `Logs`，加 `-ExtraPaths <路径...>` 可检查其他配置/日志路径。`scripts\test-ipc-acl.ps1` 可运行无需管理员的负向夹具测试。`scripts\collect-unlock-diagnostics.ps1` 需要管理员权限（非管理员退出码 2），只收集元数据/状态、脱敏日志和 ACL 信息，不收集原始 INI/JSON/机密/凭据内容。
 
 ## 下载
 
@@ -57,15 +94,44 @@ Issue 整理与处理说明见 [`docs/issues.md`](docs/issues.md)。
 
 生成便携包：`powershell -ExecutionPolicy Bypass -File scripts\package-portable.ps1`
 
+校验便携包：`powershell -ExecutionPolicy Bypass -File scripts\verify-artifacts.ps1 -Zip dist\UnlockServer-<版本>-portable.zip`（或将 `-Zip` 换成 `-Directory dist\UnlockServer-<版本>-portable`）。
+
+便携包只包含白名单运行文件、`使用说明.txt` 与 `SHA256SUMS.txt`（`使用说明.txt` 源文本在 `scripts\package-portable.ps1` 中维护），不包含 `unlockserver.ini`、`devices.json`、`local.cred`、日志或旧凭据；请安装到 `C:\Program Files\UnlockServer` 或其他管理员独占目录，不要解压到桌面/下载/D 盘等普通用户可写目录运行。当前包未做 Authenticode 代码签名，若出现未知发布者或签名异常提示请停止运行并向发布者确认。
+
+使用可信安装脚本安装/升级（管理员 PowerShell）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-local.ps1 -SourceDir dist\UnlockServer-<版本>-portable
+```
+
+- `-SourceDir` 可指向 D1 便携包 stage（`dist\UnlockServer-<版本>-portable`）或解压后的便携包根目录；脚本需管理员权限，拒绝用户可写/非受信任安装目录以及含 `devices.json`/`unlockserver.ini`/`*.log`/凭据的源目录，存在 `SHA256SUMS.txt` 时校验源文件哈希。
+- 默认安装到 `C:\Program Files\UnlockServer`（可用 `-InstallDir` 指定受信任根下的专用子目录且仅管理员可写；禁止等于 `Program Files`/`Windows` 根或 `System32`/`SysWOW64`/`Common Files` 等共享系统目录）；已有 `unlockserver.ini`、`devices.json`、密钥/日志不会被覆盖，只会把 ACL 收紧为仅 `SYSTEM/Administrators`；源文件先进入管理员独占暂存目录并校验 SHA-256，再经目标临时文件校验后替换，失败清理暂存/临时文件；目录 ACL 设为受保护 `SYSTEM/Administrators FullControl` + `Users ReadAndExecute`。`-PreserveExistingConfig` 仅用于显式声明保留已有配置，默认行为同样保留。
+- 安装完成后以管理员启动 `UnlockServer.exe` 并重新启用本机解锁，重启 Windows 让 LogonUI 重新加载 Provider，再以管理员运行：`powershell -ExecutionPolicy Bypass -File scripts\verify-install-acl.ps1`（入口要求管理员权限，非管理员退出 2；检查安装目录 ACL/必需文件/配置日志管理员独占/计划任务 Action/Provider `InprocServer32`；失败退出 1，权限不足提示管理员运行退出 2）。`tests\install-acl.test.ps1` 可运行无需管理员的负向夹具测试。
+
 ## 使用要点
 
 - 手表 / 手环请选 **BLE** 或 **全部**。搜不到时：断开与手机的蓝牙，打开可被发现或心率广播，或手动输入 MAC。
+- 手机（`UnlockPhone`）请使用「设备」页的「配对手机认证广播（USP2）」：先让手机显示配对码，再输入设备名称和 32 位配对码（可含 `-`/空格）并「配对并添加」；配对成功后列表显示你填写的标签（带「解锁广播」徽标），不再使用旧版 `UnlockPhone-XXXX` / `02:55:4C` 虚拟地址流程。配对码即密钥，不要在截图、聊天或日志中传播；旧版 v1 广播默认拒绝，仅可临时在 `unlockserver.ini` 的 `[setting]` 中设 `allowlegacyphonebeacon=1`（不推荐，完成配对后改回 `0`）。手机逻辑地址 `phone:<KeyId>` 不能建立 GATT 连接，不要勾选「保持连接」。`USP2` 需要两端时钟大致同步（约 ±5 秒内），过期的捕获广播会在约 10 秒后失效；但仍无法防止实时中继，请保留 Windows 登录密码。
 - 信号阈值越接近 0 越强。想「更近才解锁」把阈值调大（例如 `-55`）。
 - **滞后**避免在阈值附近反复锁/解锁；**信号丢失超时**决定多久没广播就不再显示 RSSI、不能据此解锁（默认 8 秒）。判「离开」另按设备类型等更久（BLE 30 秒、经典 20 秒），所以手环短暂静默不会误锁屏。
 - **锁定 / 解锁延迟**是离开或进入后要持续多久才动作（解锁默认 3 秒）。
 - 手环连着手机时电脑扫不到广播，可在设备卡片勾选「保持连接」让电脑主动维持 GATT 链路；该开关会抢占手环连接，手机 App 会同时断开。
 - 锁屏时设备在附近，直接按 Enter 即可解锁。自动解锁开启时，倒计时开始的瞬间会合成一次鼠标上滑来露出锁屏磁贴；不想要这个动画就关掉「自动解锁」，改用 Enter 或「点击解锁」。
-- 「不干预人工锁定」时，开机后第一次系统锁屏仍允许自动解锁；之后 Win+L 不会自动开。
+- 「不干预人工锁定」时，人工 Win+L 在启动后任意时刻（包括首次）都不会被自动解开；只有程序主动发出的软件锁屏（5 秒内收到系统锁屏事件确认）才可由自动解锁处理。
+- 远程解锁默认 `protocolmode=legacy`（兼容未升级服务端，仅按本地会话状态判定，不能防响应重放/伪造）；服务端升级后建议在「解锁」页切换为 `v2`（校验 nonce/ts/ok，失败不降级）。远程 TLS 默认严格校验系统信任链与主机名，也可在「解锁」页填写 SPKI pin 固定自签证书公钥（仍校验证书有效期）。
+- 「本机解锁失败时自动回退远程」默认关闭；远程解锁本身保留，本机解锁未启用/不可用时仍可用远程。锁屏点击等按会话寻址的解锁不会走远程。
+- 远程/本机密码输入后按 Enter、移出输入框或点击按钮保存；密码框不回填已保存密码，状态文字会提示未保存/已保存/保存失败。配置、日志和机密文件仅管理员可读，日志已脱敏（旧日志可能未脱敏）；诊断收集脚本需管理员运行。
+
+## 安全修复状态与暂缓项（2026-12-22）
+
+A–D 子计划的修改点摘要见顶部清单，逐项实测结果、暂缓/接受项与未验证清单见 [`UnlockServer/docs/security-remediation-status.md`](UnlockServer/docs/security-remediation-status.md)。其中已记录、避免误认为遗漏的暂缓/残余项：
+
+- Android 发布签名密钥强度、keystore 云同步位置与跨项目复用证书：暂缓（个人使用）；正式分发前必须更换高强度随机口令/独立密钥库并移出云同步。
+- `package.ps1` 输出本机 keystore 路径/别名与 `.gitignore` 无扩展名密钥库模式：随签名密钥决定暂缓。
+- Android Release 未启用 R8/混淆：低风险，暂不启用（无硬编码秘密；启用后需补 Compose/Keep 规则并回归）。
+- 远程协议 v2 服务端升级：外部依赖，未在本仓库实施也未验证；服务端未升级前默认 `legacy` 兼容模式，不能防止响应重放/伪造。
+- BLE 主动中继/RSSI/物理距离欺骗：单向广播无法彻底消除，请保留 Windows 登录密码，不把自动解锁当唯一防线；如需抗中继再评估 GATT 挑战应答/距离约束。
+- 管理员/真机验证项（真实管理员 ACL/DPAPI/安装/任务/Provider 运行时/LogonUI、实机锁屏、远程服务端联调、Android 真机配对/BLE/通知/剪贴板/开机恢复、`WindowsServiceSmoke` 其余场景）未执行，均标注「未验证」，未执行前不代表通过。
 
 常见限制：部分设备配对后不再广播，或连着手机时电脑扫不到，需要解除与手机的连接后再试。
 

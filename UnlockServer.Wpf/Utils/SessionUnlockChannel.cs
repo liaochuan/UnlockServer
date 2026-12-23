@@ -3,7 +3,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
 using System.Security.AccessControl;
-using System.Security.Principal;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -16,6 +16,10 @@ namespace UnlockServer
         private readonly string _directory;
         private readonly uint _sessionId;
 
+#if REGRESSION_TESTS
+        internal static Action<string> DirectoryPrepareHook;
+#endif
+
         public SessionUnlockChannel(string directory, uint sessionId)
         {
             if (sessionId == uint.MaxValue) throw new ArgumentOutOfRangeException(nameof(sessionId));
@@ -26,29 +30,101 @@ namespace UnlockServer
         public string PathFor(string kind) => Path.Combine(_directory,
             "unlock." + _sessionId.ToString(CultureInfo.InvariantCulture) + "." + kind);
 
-        /// <summary>
-        /// IPC 目录对 BuiltinUsers 可写（多用户共享），只接受 SYSTEM、Administrators 或当前用户写出的文件，
-        /// 防止同机其他用户伪造「点击解锁」或「认证成功」。
-        /// </summary>
-        private static bool IsTrustedWriter(string path)
+        /// <summary>16 字节高熵随机 nonce，编码为 32 位小写十六进制。</summary>
+        internal static string NewNonce()
+        {
+            var bytes = new byte[16];
+            using (var rng = RandomNumberGenerator.Create())
+                rng.GetBytes(bytes);
+            var builder = new StringBuilder(32);
+            for (int i = 0; i < bytes.Length; i++)
+                builder.Append(bytes[i].ToString("x2", CultureInfo.InvariantCulture));
+            return builder.ToString();
+        }
+
+        /// <summary>严格解析 &lt;ticks&gt;|&lt;nonce32hex&gt;（ASCII，无空白/换行）。</summary>
+        internal static bool ParseRequest(string raw, out long ticks, out string nonce)
+        {
+            ticks = 0;
+            nonce = null;
+            if (string.IsNullOrEmpty(raw)) return false;
+            int separator = raw.IndexOf('|');
+            if (separator <= 0) return false;
+            if (raw.IndexOf('|', separator + 1) >= 0) return false;
+            long parsedTicks;
+            if (!long.TryParse(raw.Substring(0, separator), NumberStyles.None,
+                    CultureInfo.InvariantCulture, out parsedTicks) || parsedTicks <= 0)
+                return false;
+            string token = raw.Substring(separator + 1);
+            if (!IsValidNonce(token)) return false;
+            ticks = parsedTicks;
+            nonce = token;
+            return true;
+        }
+
+        private static bool IsValidNonce(string value)
+        {
+            if (value == null || value.Length != 32) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+            }
+            return true;
+        }
+
+        private static void EnsureDirectory(string directory)
+        {
+#if REGRESSION_TESTS
+            if (DirectoryPrepareHook != null)
+            {
+                DirectoryPrepareHook(directory);
+                return;
+            }
+#endif
+            IpcSecurity.EnsureAdminOnlyDirectory(directory);
+        }
+
+        private static bool TryWriteRequestFile(string path, string content)
         {
             try
             {
-                var owner = new FileInfo(path).GetAccessControl()
-                    .GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
-                if (owner == null) return false;
-                if (owner.IsWellKnown(WellKnownSidType.LocalSystemSid)) return true;
-                if (owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)) return true;
-                using (var current = WindowsIdentity.GetCurrent())
-                    return current != null && owner.Equals(current.User);
-            }
-            catch
-            {
+                if (File.Exists(path))
+                {
+                    if (!IpcSecurity.IsTrustedAdminFile(path, out _)) return false;
+                    File.Delete(path);
+                }
+                WriteAsciiFileCreateNew(path, content);
+                if (IpcSecurity.IsTrustedAdminFile(path, out _)) return true;
+                TryDeleteCreatedFile(path);
                 return false;
             }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
         }
 
-        private static void TryDelete(string path)
+        private static void WriteAsciiFileCreateNew(string path, string content)
+        {
+            var bytes = Encoding.ASCII.GetBytes(content ?? "");
+#if REGRESSION_TESTS
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush(true);
+            }
+#else
+            var security = new FileSecurity();
+            security.SetSecurityDescriptorSddlForm(IpcSecurity.AdminFileSddl);
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileSystemRights.WriteData,
+                FileShare.None, 4096, FileOptions.WriteThrough, security))
+            {
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush(true);
+            }
+#endif
+        }
+
+        private static void TryDeleteCreatedFile(string path)
         {
             try { File.Delete(path); } catch { }
         }
@@ -59,16 +135,15 @@ namespace UnlockServer
             {
                 var path = PathFor("now");
                 if (!File.Exists(path)) return false;
-                if (!IsTrustedWriter(path))
-                {
-                    // 自愈：删掉伪造文件，避免它一直挡住正常点击。
-                    TryDelete(path);
-                    return false;
-                }
-                var raw = File.ReadAllText(path).Trim();
+                if (!IpcSecurity.IsTrustedAdminFile(path, out _)) return false;
+                string raw;
+                try { raw = File.ReadAllText(path); }
+                catch (IOException) { return false; }
+                catch (UnauthorizedAccessException) { return false; }
                 File.Delete(path);
-                if (!long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var ticks)) return false;
-                return ticks > 0 && ticks <= now.Ticks && now.Ticks - ticks <= TimeSpan.FromSeconds(20).Ticks;
+                if (!ParseRequest(raw, out var ticks, out _)) return false;
+                return ticks <= now.Ticks &&
+                    now.Ticks - ticks < TimeSpan.FromSeconds(20).Ticks;
             }
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
@@ -84,42 +159,49 @@ namespace UnlockServer
 
         private bool RequestCore(Action pulse, Action<int> delay, int attempts)
         {
-            var token = DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture);
+            var ticks = DateTime.UtcNow.Ticks;
+            var nonce = NewNonce();
+            var content = ticks.ToString(CultureInfo.InvariantCulture) + "|" + nonce;
             var request = PathFor("req");
             var result = PathFor("result");
-            Directory.CreateDirectory(_directory);
+            bool wrote = false;
             try
             {
-                // 一次请求只写一次。删除文件仅代表已提交，必须等待相同令牌的认证结果。
-                File.WriteAllText(request, token, Encoding.ASCII);
+                EnsureDirectory(_directory);
+                if (!TryWriteRequestFile(request, content)) return false;
+                wrote = true;
                 for (int i = 0; i < attempts; i++)
                 {
                     pulse();
                     delay(400);
-                    string reply;
                     if (!File.Exists(result)) continue;
-                    if (!IsTrustedWriter(result))
-                    {
-                        TryDelete(result);
-                        continue;
-                    }
-                    try { reply = File.ReadAllText(result).Trim(); }
+                    if (!IpcSecurity.IsTrustedAdminFile(result, out _)) continue;
+                    string reply;
+                    try { reply = File.ReadAllText(result); }
                     catch (IOException) { continue; }
-                    if (reply == token + "|ok") return true;
-                    if (reply == token + "|fail") return false;
+                    catch (UnauthorizedAccessException) { continue; }
+                    if (reply == nonce + "|ok") return true;
+                    if (reply == nonce + "|fail") return false;
                 }
                 return false;
             }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
             finally
             {
-                // 超时后撤回自己的请求，避免稍后锁屏组件恢复时意外执行。
-                try
+                // 超时后仅撤回本次写入且仍可信的请求，避免误删其他请求或跟随不可信路径。
+                if (wrote)
                 {
-                    if (File.Exists(request) && File.ReadAllText(request).Trim() == token)
-                        File.Delete(request);
+                    try
+                    {
+                        if (File.Exists(request) &&
+                            IpcSecurity.IsTrustedAdminFile(request, out _) &&
+                            File.ReadAllText(request) == content)
+                            File.Delete(request);
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
                 }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
             }
         }
     }

@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Windows;
+using UnlockServer.Services;
 
 namespace UnlockServer
 {
@@ -40,6 +41,15 @@ namespace UnlockServer
                 IsHideRun = true;
             }
 
+            try
+            {
+                ConfigService.HardenStartupFiles();
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine("启动时收紧文件权限失败: " + LogRedactor.ForException(ex));
+            }
+            LocalUnlock.HardenDataDirectoryOnStartup();
             LocalUnlock.EnsureInstalled();
 
             // 全局异常处理
@@ -51,7 +61,7 @@ namespace UnlockServer
 
         private void App_DispatcherUnhandledException(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
         {
-            LogHelper.WriteLine($"UI线程异常: {e.Exception.Message}\n{e.Exception.StackTrace}");
+            LogHelper.WriteLine($"UI线程异常: {LogRedactor.ForException(e.Exception)}");
             e.Handled = true;
         }
 
@@ -59,7 +69,7 @@ namespace UnlockServer
         {
             if (e.ExceptionObject is Exception ex)
             {
-                LogHelper.WriteLine($"非UI线程异常: {ex.Message}\n{ex.StackTrace}");
+                LogHelper.WriteLine($"非UI线程异常: {LogRedactor.ForException(ex)}");
             }
         }
 

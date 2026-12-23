@@ -11,7 +11,9 @@ namespace UnlockServer.Models
         private string _serverIp = "127.0.0.1";
         private int _serverPort = 2084;
         private string _username = "";
-        private string _password = "";
+        private string _tlsSpkiPinSha256 = "";
+        private string _remoteProtocolMode = RemoteUnlockProtocol.LegacyModeSetting;
+        private bool _allowRemoteFallback;
         private int _rssiThreshold = -70;
         private string _deviceAddress = "";
         private int _bluetoothType = 2; // 1=Classic, 2=BLE
@@ -30,6 +32,7 @@ namespace UnlockServer.Models
         private int _presenceTimeout = 8;
         private bool _requireAllDevices;
         private bool _useLocalUnlock = true;
+        private bool _allowLegacyPhoneBeacon;
         private List<BoundDevice> _devices = new List<BoundDevice>();
 
         /// <summary>
@@ -51,7 +54,7 @@ namespace UnlockServer.Models
         }
 
         /// <summary>
-        /// 用户名
+        /// 用户名（仅内存使用，持久化在 SecretStore，不写入 INI/日志）
         /// </summary>
         public string Username
         {
@@ -60,12 +63,35 @@ namespace UnlockServer.Models
         }
 
         /// <summary>
-        /// 密码
+        /// 是否已保存远程/本机解锁密码（只保存布尔状态，密码明文不进入 AppSettings 持久化）
         /// </summary>
-        public string Password
+        public bool HasSavedPassword { get; set; }
+
+        /// <summary>
+        /// 远程服务器证书 SPKI SHA-256 固定值（可选，64 位十六进制；非秘密配置）
+        /// </summary>
+        public string TlsSpkiPinSha256
         {
-            get => _password;
-            set => SetProperty(ref _password, value);
+            get => _tlsSpkiPinSha256;
+            set => SetProperty(ref _tlsSpkiPinSha256, value ?? "");
+        }
+
+        /// <summary>
+        /// 远程解锁协议模式："legacy"（默认，兼容未升级服务端）或 "v2"（必须校验响应 nonce/ts/ok）
+        /// </summary>
+        public string RemoteProtocolMode
+        {
+            get => _remoteProtocolMode;
+            set => SetProperty(ref _remoteProtocolMode, RemoteUnlockProtocol.NormalizeModeSetting(value));
+        }
+
+        /// <summary>
+        /// 本机解锁失败时是否自动回退远程解锁（默认关闭）
+        /// </summary>
+        public bool AllowRemoteFallback
+        {
+            get => _allowRemoteFallback;
+            set => SetProperty(ref _allowRemoteFallback, value);
         }
 
         /// <summary>
@@ -221,6 +247,15 @@ namespace UnlockServer.Models
         {
             get => _useLocalUnlock;
             set => SetProperty(ref _useLocalUnlock, value);
+        }
+
+        /// <summary>
+        /// 兼容开关：是否接受旧版未认证 USP1 固定地址广播。默认 false（不安全，仅高级配置 INI 可临时开启）。
+        /// </summary>
+        public bool AllowLegacyPhoneBeacon
+        {
+            get => _allowLegacyPhoneBeacon;
+            set => SetProperty(ref _allowLegacyPhoneBeacon, value);
         }
 
         public List<BoundDevice> Devices

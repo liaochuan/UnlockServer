@@ -3,6 +3,7 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants>REGRESSION_TESTS</DefineConstants>
     <NoWarn>CS0067;CS0414</NoWarn>
   </PropertyGroup>
   <ItemGroup>
@@ -12,12 +13,30 @@
     <Compile Include="../../UnlockServer.Wpf/ViewModels/DeviceListViewModel.cs" Link="DeviceListViewModel.cs" />
     <Compile Include="../../UnlockServer.Wpf/ViewModels/ViewModelBase.cs" Link="ViewModelBase.cs" />
     <Compile Include="../../UnlockServer.Wpf/ViewModels/RelayCommand.cs" Link="RelayCommand.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Models/AppSettings.cs" Link="AppSettings.cs" />
     <Compile Include="../../UnlockServer.Wpf/Models/BluetoothDeviceModel.cs" Link="BluetoothDeviceModel.cs" />
     <Compile Include="../../UnlockServer.Wpf/Models/BoundDevice.cs" Link="BoundDevice.cs" />
+    <Compile Include="PhoneBeaconTests.cs" />
     <Compile Include="PlatformDoubles.cs" />
     <Compile Include="Program.cs" />
+    <Compile Include="RemoteTlsTests.cs" />
+    <Compile Include="SecretStoreTests.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Services/ConfigNotice.cs" Link="ConfigNotice.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Services/SecretStore.cs" Link="SecretStore.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Utils/IpcSecurity.cs" Link="IpcSecurity.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Utils/LogRedactor.cs" Link="LogRedactor.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Utils/LocalUnlock.Credential.cs" Link="LocalUnlock.Credential.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Utils/ProviderRegistrationPolicy.cs" Link="ProviderRegistrationPolicy.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Utils/UnlockMaintenancePolicy.cs" Link="UnlockMaintenancePolicy.cs" />
     <Compile Include="../../UnlockServer.Wpf/Utils/SessionUnlockChannel.cs" Link="SessionUnlockChannel.cs" />
     <Compile Include="../../UnlockServer.Wpf/Utils/PresenceThrottle.cs" Link="PresenceThrottle.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Utils/SessionSwitchClass.cs" Link="SessionSwitchClass.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Utils/RemoteUnlockProtocol.cs" Link="RemoteUnlockProtocol.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Utils/SslTcpClient.cs" Link="SslTcpClient.cs" />
     <Compile Include="../../UnlockServer.Wpf/Services/UnlockPhoneAdvertisement.cs" Link="UnlockPhoneAdvertisement.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Services/UnlockPhoneBeacon.cs" Link="UnlockPhoneBeacon.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Services/PhoneKeyStore.cs" Link="PhoneKeyStore.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Services/PhoneBeaconVerifier.cs" Link="PhoneBeaconVerifier.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Services/DeviceStore.cs" Link="DeviceStore.cs" />
   </ItemGroup>
 </Project>

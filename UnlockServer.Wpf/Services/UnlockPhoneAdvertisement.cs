@@ -3,8 +3,10 @@ using System;
 namespace UnlockServer.Services
 {
     /// <summary>
-    /// 解析 UnlockPhone（Android）的 BLE 广播载荷：
+    /// [Legacy v1，未认证，默认拒绝] 解析 UnlockPhone（Android）旧版 BLE 广播载荷：
     /// Manufacturer Specific Data，Company ID 0xFFFF，载荷 = ASCII "USP1" + 6 字节虚拟地址。
+    /// 仅保留给显式开启 AllowLegacyPhoneBeacon 的临时兼容路径；默认在场判定必须使用
+    /// v2 认证广播 <see cref="UnlockPhoneBeacon"/>，不得把 USP1 当作在场信号。
     /// 虚拟地址固定以 02:55:4C 开头（本地管理单播），只作为稳定逻辑标识，
     /// 不对应手机真实蓝牙 MAC，也不能用于建立连接。
     /// </summary>

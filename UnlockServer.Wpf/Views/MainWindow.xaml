@@ -110,6 +110,12 @@
                         <TextBlock Text="{Binding SetupHint}" FontSize="11" Foreground="{StaticResource WarningBrush}"
                                    TextWrapping="Wrap" Margin="0,4,12,0"
                                    Visibility="{Binding HasSetupHint, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                        <TextBlock Text="{Binding MigrationNoticeText}" FontSize="11" Foreground="{StaticResource WarningBrush}"
+                                   TextWrapping="Wrap" Margin="0,4,12,0"
+                                   Visibility="{Binding HasMigrationNotice, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                        <TextBlock Text="{Binding PhoneKeyLoadNoticeText}" FontSize="11" Foreground="{StaticResource WarningBrush}"
+                                   TextWrapping="Wrap" Margin="0,4,12,0"
+                                   Visibility="{Binding HasPhoneKeyLoadNotice, Converter={StaticResource BoolToVisibilityConverter}}"/>
                     </StackPanel>
                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
                         <Button Command="{Binding ToggleMonitoringCommand}" Style="{StaticResource PrimaryButtonStyle}" Padding="14,8" Margin="0,0,8,0">
@@ -264,6 +270,9 @@
                                                                 <DataTrigger Binding="{Binding BluetoothType}" Value="1">
                                                                     <Setter Property="Visibility" Value="Collapsed"/>
                                                                 </DataTrigger>
+                                                                <DataTrigger Binding="{Binding IsPhoneBeacon}" Value="True">
+                                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                                </DataTrigger>
                                                             </Style.Triggers>
                                                         </Style>
                                                     </CheckBox.Style>
@@ -306,6 +315,9 @@
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
                         <TextBlock Text="本机解锁" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}"/>
                         <TextBlock Grid.Row="1" Text="填写 Windows 登录密码（不是 PIN），启用后锁屏可直接解开。如果该账户只能用 PIN / 指纹 / 面容登录，此方式会失败。"
@@ -322,7 +334,11 @@
                             </StackPanel>
                             <StackPanel Grid.Column="2">
                                 <TextBlock Text="Windows 密码" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,3"/>
-                                <PasswordBox x:Name="PasswordBox" Style="{StaticResource ModernPasswordBoxStyle}" PasswordChanged="PasswordBox_PasswordChanged"/>
+                                <PasswordBox x:Name="PasswordBox" Style="{StaticResource ModernPasswordBoxStyle}"
+                                             PasswordChanged="PasswordBox_PasswordChanged"
+                                             LostFocus="PasswordBox_LostFocus"
+                                             KeyDown="PasswordBox_KeyDown"/>
+                                <TextBlock Text="{Binding PasswordStatusText}" FontSize="10" Foreground="{StaticResource TextDisabledBrush}" Margin="0,2,0,0"/>
                             </StackPanel>
                         </Grid>
                         <TextBlock Grid.Row="3" Text="{Binding LocalUnlockStatus}" FontSize="11" Margin="0,0,0,8"
@@ -369,8 +385,36 @@
                             <TextBox Text="{Binding Settings.ServerIp, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource ModernTextBoxStyle}"/>
                             <TextBox Grid.Column="2" Text="{Binding Settings.ServerPort, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource ModernTextBoxStyle}"/>
                         </Grid>
-                        <Button Grid.Row="9" Content="测试远程服务" Style="{StaticResource SecondaryButtonStyle}"
-                                Command="{Binding TestServerCommand}" Padding="10,7" Margin="0,8,0,0" HorizontalAlignment="Left"/>
+                        <TextBox Grid.Row="9" Margin="0,8,0,0"
+                                 Text="{Binding Settings.TlsSpkiPinSha256, UpdateSourceTrigger=PropertyChanged}"
+                                 Style="{StaticResource ModernTextBoxStyle}"
+                                 ToolTip="可选：服务器证书 SPKI SHA-256 固定值（64 位十六进制）；留空使用系统信任链与主机名校验"/>
+                        <Grid Grid.Row="10" Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="8"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="远程协议" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                            <ComboBox Grid.Column="1" Margin="8,0,0,0" FontSize="11"
+                                      SelectedValuePath="Tag"
+                                      SelectedValue="{Binding Settings.RemoteProtocolMode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                      ToolTip="legacy 为默认兼容模式；v2 需要服务端升级并按协议回显 nonce/ts">
+                                <ComboBoxItem Content="legacy（默认）" Tag="legacy"/>
+                                <ComboBoxItem Content="v2（需服务端升级）" Tag="v2"/>
+                            </ComboBox>
+                            <Button Grid.Column="3" Content="测试远程服务" Style="{StaticResource SecondaryButtonStyle}"
+                                    Command="{Binding TestServerCommand}" Padding="10,7"/>
+                        </Grid>
+                        <CheckBox Grid.Row="11" Content="本机解锁失败时自动回退远程（默认关）" Style="{StaticResource ToggleSwitchStyle}"
+                                  IsChecked="{Binding Settings.AllowRemoteFallback}" FontSize="12" Margin="0,10,0,0"/>
+                        <StackPanel Grid.Row="12" Margin="0,4,0,0">
+                            <TextBlock Text="关闭时仅在本机解锁不可用/未启用时使用远程；本机失败不会自动改走远程"
+                                       FontSize="11" Foreground="{StaticResource TextDisabledBrush}" TextWrapping="Wrap"/>
+                            <TextBlock Text="{Binding RemoteProtocolModeHint}"
+                                       FontSize="11" Foreground="{StaticResource TextDisabledBrush}" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                        </StackPanel>
                     </Grid>
                 </Border>
 

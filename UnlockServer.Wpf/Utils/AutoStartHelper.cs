@@ -32,8 +32,15 @@ namespace UnlockServer
                 var logonTrigger = (ILogonTrigger)task.Triggers.Create(_TASK_TRIGGER_TYPE2.TASK_TRIGGER_LOGON);
                 logonTrigger.Delay = "PT15S";
 
+                var exePath = Process.GetCurrentProcess().MainModule.FileName;
+                if (string.IsNullOrWhiteSpace(exePath) || !IpcSecurity.IsUnderTrustedInstallRoot(exePath))
+                {
+                    LogHelper.WriteLine("拒绝创建开机自启任务：程序不在受信任安装目录: " + exePath);
+                    return false;
+                }
+
                 IExecAction action = (IExecAction)task.Actions.Create(_TASK_ACTION_TYPE.TASK_ACTION_EXEC);
-                action.Path = Process.GetCurrentProcess().MainModule.FileName;
+                action.Path = exePath;
                 action.Arguments = "hide";
 
                 task.Settings.ExecutionTimeLimit = "PT0S";
@@ -57,7 +64,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"添加开机自启失败: {ex.Message}");
+                LogHelper.WriteLine($"添加开机自启失败: {LogRedactor.ForException(ex)}");
                 return false;
             }
         }
@@ -85,7 +92,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"移除开机自启失败: {ex.Message}");
+                LogHelper.WriteLine($"移除开机自启失败: {LogRedactor.ForException(ex)}");
                 return false;
             }
         }
@@ -111,7 +118,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"检查开机自启状态失败: {ex.Message}");
+                LogHelper.WriteLine($"检查开机自启状态失败: {LogRedactor.ForException(ex)}");
             }
             return isExists;
         }

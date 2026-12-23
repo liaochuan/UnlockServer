@@ -75,6 +75,11 @@ namespace UnlockServer.Services
         private int _scanUsers;
         private int _discoveryUsers;
         private volatile int _scanGeneration;
+        private readonly PhoneKeyStore _phoneKeyStore = new PhoneKeyStore();
+        private readonly PhoneBeaconVerifier _phoneBeaconVerifier = new PhoneBeaconVerifier(null);
+        private volatile bool _allowLegacyPhoneBeacon;
+        private volatile bool _phoneKeyLoadFailed;
+        private int _legacyPhoneBeaconWarningLogged;
         private int EffectiveBluetoothType => _discoveryUsers > 0 ? 0 : _bluetoothType;
         private DateTime _lastAdvertisement = DateTime.MinValue;
         private DateTime _lastWatcherActivity = DateTime.MinValue;
@@ -120,6 +125,44 @@ namespace UnlockServer.Services
             _cleanupTimer.Elapsed += CleanupTimer_Elapsed;
             _keepAliveTimer = new System.Timers.Timer(3000);
             _keepAliveTimer.Elapsed += KeepAliveTimer_Elapsed;
+            ReloadPhoneKeys();
+        }
+
+        public bool AllowLegacyPhoneBeacon
+        {
+            get => _allowLegacyPhoneBeacon;
+            set
+            {
+                _allowLegacyPhoneBeacon = value;
+                if (value) WarnLegacyPhoneBeaconOnce();
+            }
+        }
+
+        public bool PhoneKeyLoadFailed => _phoneKeyLoadFailed;
+
+        /// <summary>
+        /// 重新加载手机认证广播密钥库；读取/解析失败时清空已加载密钥并 fail closed 忽略全部 USP2。
+        /// </summary>
+        public void ReloadPhoneKeys()
+        {
+            try
+            {
+                _phoneBeaconVerifier.Replace(_phoneKeyStore.LoadAll());
+                _phoneKeyLoadFailed = false;
+            }
+            catch (Exception ex)
+            {
+                _phoneBeaconVerifier.Replace(null);
+                _phoneKeyLoadFailed = true;
+                LogHelper.WriteLine("加载手机配对密钥失败，已拒绝认证广播: " + ex.GetType().Name);
+            }
+            if (_allowLegacyPhoneBeacon) WarnLegacyPhoneBeaconOnce();
+        }
+
+        private void WarnLegacyPhoneBeaconOnce()
+        {
+            if (Interlocked.Exchange(ref _legacyPhoneBeaconWarningLogged, 1) == 0)
+                LogHelper.WriteLine("legacy 未认证广播已启用：USP1 固定虚拟地址广播不抗伪造/重放，仅作临时兼容");
         }
 
         public bool IsAdvertisementAlive
@@ -177,7 +220,7 @@ namespace UnlockServer.Services
         {
             var next = new HashSet<string>(
                 (addresses ?? Enumerable.Empty<string>()).Select(BluetoothDiscover.NormalizeAddress)
-                    .Where(n => !string.IsNullOrEmpty(n)),
+                    .Where(n => !string.IsNullOrEmpty(n) && !BoundDevice.IsNonConnectablePhoneAddress(n)),
                 StringComparer.OrdinalIgnoreCase);
             var same = next.SetEquals(_maintained);
             _maintained = next;
@@ -189,7 +232,7 @@ namespace UnlockServer.Services
             }
 
             if (!same)
-                LogHelper.WriteLine($"保持连接设备: {(next.Count == 0 ? "无" : string.Join(", ", next))}");
+                LogHelper.WriteLine($"保持连接设备: {(next.Count == 0 ? "无" : string.Join(", ", next.Select(LogRedactor.MaskAddress)))}");
 
             foreach (var address in next)
                 StartGattSession(address);
@@ -197,12 +240,19 @@ namespace UnlockServer.Services
 
         public bool IsAddressConnected(string address)
         {
+            if (!IsConnectableAddress(address)) return false;
             var n = BluetoothDiscover.NormalizeAddress(address);
             return !string.IsNullOrEmpty(n) && IsConnected(n);
         }
 
+        private static bool IsConnectableAddress(string address)
+        {
+            return !string.IsNullOrWhiteSpace(address) && !BoundDevice.IsNonConnectablePhoneAddress(address);
+        }
+
         private bool IsConnected(string n)
         {
+            if (!IsConnectableAddress(n)) return false;
             if (!IsScanning) return false;
             if (_heldLe.TryGetValue(n, out var le))
             {
@@ -515,7 +565,7 @@ namespace UnlockServer.Services
             catch (Exception ex)
             {
                 StopDeviceWatcher(ref watcher, type);
-                LogHelper.WriteLine($"启动 {type} 枚举失败: {ex.Message}");
+                LogHelper.WriteLine($"启动 {type} 枚举失败: {LogRedactor.ForException(ex)}");
             }
         }
 
@@ -544,7 +594,7 @@ namespace UnlockServer.Services
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"启动广播扫描失败: {ex.Message}");
+                LogHelper.WriteLine($"启动广播扫描失败: {LogRedactor.ForException(ex)}");
             }
         }
 
@@ -584,14 +634,17 @@ namespace UnlockServer.Services
             if (string.IsNullOrEmpty(address)) return;
 
             var name = args.Advertisement?.LocalName;
-            // Android 标准 BLE 广播使用会轮换的随机地址，无法直接绑定真实 MAC。
-            // UnlockPhone 在 Manufacturer Data 中携带稳定虚拟地址，这里整体替换为虚拟地址，
-            // 使其与现有按地址匹配的在场判定、RSSI 刷新和绑定配置兼容。
-            var isUnlockPhone = TryGetUnlockPhoneAdvertisement(args.Advertisement, out var virtualAddress, out var virtualName);
+            // UnlockPhone v2（USP2）只能在已配对密钥验证通过后替换为逻辑地址 phone:<KeyId>；
+            // 验证失败的 USP2 整体忽略，绝不降级到 legacy USP1 或真实随机地址。
+            var resolution = ResolveAdvertisement(args.Advertisement, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            if (resolution.Kind == PhoneBeaconResolutionKind.Ignored) return;
+            var isUnlockPhone = resolution.Kind == PhoneBeaconResolutionKind.MatchedV2 ||
+                resolution.Kind == PhoneBeaconResolutionKind.MatchedLegacy;
             if (isUnlockPhone)
             {
-                address = virtualAddress;
-                name = virtualName;
+                address = resolution.Address;
+                name = resolution.Name;
+                if (resolution.UsedLegacy) WarnLegacyPhoneBeaconOnce();
             }
             var observedAt = args.Timestamp.LocalDateTime;
             lock (_scanLock)
@@ -609,39 +662,34 @@ namespace UnlockServer.Services
         }
 
         /// <summary>
-        /// 从广播的 Manufacturer Data 中查找 UnlockPhone 载荷。
-        /// 任一条目匹配失败都继续尝试后续条目；全部失败时清空输出。
+        /// 复制 CompanyId=0xFFFF 的 Manufacturer Data 后交给纯解析器决策：
+        /// 任一合法 USP2 命中；失败 USP2 忽略整包；USP1 仅显式开启 legacy 开关时解析。
         /// </summary>
-        private static bool TryGetUnlockPhoneAdvertisement(
-            BluetoothLEAdvertisement advertisement, out string address, out string name)
+        private PhoneBeaconResolution ResolveAdvertisement(BluetoothLEAdvertisement advertisement, long nowUnixMs)
         {
-            address = null;
-            name = null;
-            var items = advertisement?.ManufacturerData;
-            if (items == null) return false;
-
-            foreach (var item in items)
+            var items = new List<PhoneBeaconManufacturerData>();
+            var source = advertisement?.ManufacturerData;
+            if (source != null)
             {
-                if (item == null || item.CompanyId != UnlockPhoneAdvertisement.CompanyId || item.Data == null)
-                    continue;
-
-                byte[] payload;
-                try
+                foreach (var item in source)
                 {
-                    CryptographicBuffer.CopyToByteArray(item.Data, out payload);
+                    if (item == null || item.CompanyId != UnlockPhoneBeacon.CompanyId || item.Data == null)
+                        continue;
+                    byte[] payload;
+                    try
+                    {
+                        CryptographicBuffer.CopyToByteArray(item.Data, out payload);
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                    if (payload == null) continue;
+                    items.Add(new PhoneBeaconManufacturerData(item.CompanyId, payload));
                 }
-                catch
-                {
-                    continue;
-                }
-
-                if (UnlockPhoneAdvertisement.TryParse(item.CompanyId, payload, out address, out name))
-                    return true;
             }
-
-            address = null;
-            name = null;
-            return false;
+            return PhoneBeaconAdvertisementResolver.Resolve(
+                items, nowUnixMs, _phoneBeaconVerifier, _allowLegacyPhoneBeacon);
         }
 
         private void OnWatcherAdded(DeviceInformation deviceInfo, string type)
@@ -731,7 +779,7 @@ namespace UnlockServer.Services
                     copy.IsConnected = connected;
                     return copy;
                 });
-                LogHelper.WriteLine($"蓝牙连接变化: {address} {(connected ? "已连接" : "已断开")}");
+                LogHelper.WriteLine($"蓝牙连接变化: {LogRedactor.MaskAddress(address)} {(connected ? "已连接" : "已断开")}");
             }
         }
 
@@ -739,7 +787,7 @@ namespace UnlockServer.Services
         {
             foreach (var addr in _pinned)
             {
-                if (IsConnected(addr))
+                if (IsConnectableAddress(addr) && IsConnected(addr))
                     return true;
             }
             return false;
@@ -769,7 +817,8 @@ namespace UnlockServer.Services
                     RestartAdvertisementWatcher("stopped or no advertisements");
                 if (_pinnedAttachGeneration != _scanGeneration &&
                     (DateTime.Now - _lastPinnedAttach).TotalSeconds >= RecoveryIntervalSeconds &&
-                    _pinned.Any(address => !_heldLe.ContainsKey(address) && !_heldClassic.ContainsKey(address)))
+                    _pinned.Any(address => IsConnectableAddress(address) &&
+                        !_heldLe.ContainsKey(address) && !_heldClassic.ContainsKey(address)))
                     AttachPinnedDevices();
                 if (_maintained.Count > 0 && (DateTime.Now - _lastSessionRetry).TotalSeconds >= 30)
                 {
@@ -782,7 +831,7 @@ namespace UnlockServer.Services
                     }
                 }
             }
-            catch (Exception ex) { LogHelper.WriteLine($"蓝牙扫描恢复失败: {ex.Message}"); }
+            catch (Exception ex) { LogHelper.WriteLine($"蓝牙扫描恢复失败: {LogRedactor.ForException(ex)}"); }
             finally { Monitor.Exit(_scanLock); }
         }
 
@@ -800,7 +849,8 @@ namespace UnlockServer.Services
 
         private void AttachPinnedDevices()
         {
-            if (!IsScanning || _isDisposed || _pinned.Count == 0) return;
+            if (!IsScanning || _isDisposed || _pinned.Count == 0 ||
+                !_pinned.Any(IsConnectableAddress)) return;
             var generation = _scanGeneration;
             if (_pinnedAttachGeneration == generation)
             {
@@ -819,7 +869,7 @@ namespace UnlockServer.Services
                 }
                 catch (Exception ex)
                 {
-                    LogHelper.WriteLine($"绑定设备连接监听失败: {ex.Message}");
+                    LogHelper.WriteLine($"绑定设备连接监听失败: {LogRedactor.ForException(ex)}");
                 }
                 finally
                 {
@@ -923,7 +973,7 @@ namespace UnlockServer.Services
                 }
                 catch (Exception ex)
                 {
-                    LogHelper.WriteLine($"BLE 连接状态读取失败: {ex.Message}");
+                    LogHelper.WriteLine($"BLE 连接状态读取失败: {LogRedactor.ForException(ex)}");
                 }
             }
         }
@@ -941,7 +991,7 @@ namespace UnlockServer.Services
                 }
                 catch (Exception ex)
                 {
-                    LogHelper.WriteLine($"经典蓝牙连接状态读取失败: {ex.Message}");
+                    LogHelper.WriteLine($"经典蓝牙连接状态读取失败: {LogRedactor.ForException(ex)}");
                 }
             }
         }
@@ -972,19 +1022,19 @@ namespace UnlockServer.Services
 
         private void StartGattSession(string address)
         {
-            if (string.IsNullOrEmpty(address) || _gattSessions.ContainsKey(address)) return;
+            if (!IsConnectableAddress(address) || _gattSessions.ContainsKey(address)) return;
             if (!_sessionPending.TryAdd(address, 0)) return;
             Task.Run(async () =>
             {
                 try { await EnsureGattSessionAsync(address).ConfigureAwait(false); }
-                catch (Exception ex) { LogHelper.WriteLine($"保持 GATT 连接失败 {address}: {ex.Message}"); }
+                catch (Exception ex) { LogHelper.WriteLine($"保持 GATT 连接失败 {LogRedactor.MaskAddress(address)}: {LogRedactor.ForException(ex)}"); }
                 finally { _sessionPending.TryRemove(address, out _); }
             });
         }
 
         private async Task EnsureGattSessionAsync(string address)
         {
-            if (string.IsNullOrEmpty(address)) return;
+            if (!IsConnectableAddress(address)) return;
             if (!_maintained.Contains(address) || _gattSessions.ContainsKey(address)) return;
             if (!ApiInformation.IsTypePresent("Windows.Devices.Bluetooth.GenericAttributeProfile.GattSession"))
                 return;
@@ -1017,7 +1067,7 @@ namespace UnlockServer.Services
                 }
 
                 try { session.SessionStatusChanged += OnGattSessionStatusChanged; } catch { }
-                LogHelper.WriteLine($"已保持 GATT 连接: {address}");
+                LogHelper.WriteLine($"已保持 GATT 连接: {LogRedactor.MaskAddress(address)}");
             }
             catch (Exception ex)
             {
@@ -1026,7 +1076,7 @@ namespace UnlockServer.Services
                     try { session.MaintainConnection = false; } catch { }
                     try { session.Dispose(); } catch { }
                 }
-                LogHelper.WriteLine($"保持 GATT 连接失败 {address}: {ex.Message}");
+                LogHelper.WriteLine($"保持 GATT 连接失败 {LogRedactor.MaskAddress(address)}: {LogRedactor.ForException(ex)}");
             }
         }
 
@@ -1063,7 +1113,7 @@ namespace UnlockServer.Services
                 try { session.MaintainConnection = false; } catch { }
                 try { session.Dispose(); } catch { }
             });
-            LogHelper.WriteLine($"已释放 GATT 连接: {address}");
+            LogHelper.WriteLine($"已释放 GATT 连接: {LogRedactor.MaskAddress(address)}");
         }
 
         // 仓库内 Windows.winmd 较旧，BluetoothDeviceId 上缺少 FromId；
@@ -1093,7 +1143,7 @@ namespace UnlockServer.Services
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"BluetoothDeviceId.FromId 失败: {ex.Message}");
+                LogHelper.WriteLine($"BluetoothDeviceId.FromId 失败: {LogRedactor.ForException(ex)}");
                 return null;
             }
         }
@@ -1155,7 +1205,8 @@ namespace UnlockServer.Services
             if (isNew)
             {
                 DeviceDiscovered?.Invoke(this, device);
-                LogHelper.WriteLine($"发现设备: {device.DisplayName} [{address}] {rssi}dBm {(isPaired ? "(已配对)" : "")}");
+                string nameInfo = string.IsNullOrEmpty(device.Name) ? "无名称" : "名称长度=" + device.Name.Length;
+                LogHelper.WriteLine($"发现设备: [{LogRedactor.MaskAddress(address)}] 类型={type} {nameInfo} {rssi}dBm {(isPaired ? "(已配对)" : "")}");
             }
             else if (observedAt != DateTime.MinValue && device.LastSeen == observedAt)
             {
@@ -1176,7 +1227,7 @@ namespace UnlockServer.Services
                 }
                 catch (Exception ex)
                 {
-                    LogHelper.WriteLine($"加载已配对设备失败: {ex.Message}");
+                    LogHelper.WriteLine($"加载已配对设备失败: {LogRedactor.ForException(ex)}");
                 }
             });
         }
@@ -1197,7 +1248,7 @@ namespace UnlockServer.Services
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"加载经典已配对失败: {ex.Message}");
+                LogHelper.WriteLine($"加载经典已配对失败: {LogRedactor.ForException(ex)}");
             }
         }
 
@@ -1216,7 +1267,7 @@ namespace UnlockServer.Services
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"加载 BLE 已配对失败: {ex.Message}");
+                LogHelper.WriteLine($"加载 BLE 已配对失败: {LogRedactor.ForException(ex)}");
             }
         }
 
@@ -1259,7 +1310,7 @@ namespace UnlockServer.Services
                 if (((ICollection<KeyValuePair<string, BluetoothDeviceModel>>)_devices).Remove(entry))
                 {
                     DeviceLost?.Invoke(this, entry.Key);
-                    LogHelper.WriteLine($"设备超时移除: {entry.Value.DisplayName} [{entry.Key}]");
+                    LogHelper.WriteLine($"设备超时移除: [{LogRedactor.MaskAddress(entry.Key)}] 类型={entry.Value.Type}");
                 }
             }
         }

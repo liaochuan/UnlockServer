@@ -38,9 +38,7 @@ namespace UnlockServer.Views
             // 初始化系统托盘
             InitializeNotifyIcon();
 
-            // 加载密码到 PasswordBox
-            PasswordBox.Password = _viewModel.Settings.Password;
-
+            // 已保存密码只显示状态，不回填明文到 PasswordBox。
             Loaded += MainWindow_Loaded;
         }
 
@@ -171,7 +169,7 @@ namespace UnlockServer.Views
         private void ViewModel_OnRequestSearchDevice(object sender, int bluetoothType)
         {
             var deviceListWindow = new DeviceListWindow(bluetoothType, _viewModel.Settings.DeviceAddress,
-                _viewModel.Settings.PresenceTimeout)
+                _viewModel.Settings.PresenceTimeout, _viewModel.AddOrUpdatePhoneDevice)
             {
                 Owner = this
             };
@@ -198,9 +196,20 @@ namespace UnlockServer.Views
 
         private void PasswordBox_PasswordChanged(object sender, RoutedEventArgs e)
         {
-            if (_viewModel?.Settings != null)
+            _viewModel?.SetPendingPassword(PasswordBox.Password);
+        }
+
+        private void PasswordBox_LostFocus(object sender, RoutedEventArgs e)
+        {
+            _viewModel?.CommitPendingPassword();
+        }
+
+        private void PasswordBox_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            if (e.Key == Key.Enter)
             {
-                _viewModel.Settings.Password = PasswordBox.Password;
+                e.Handled = true;
+                _viewModel?.CommitPendingPassword();
             }
         }
 

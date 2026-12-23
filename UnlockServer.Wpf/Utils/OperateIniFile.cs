@@ -66,16 +66,6 @@ namespace UnlockServer
             return t;
         }
 
-        public static string ReadSafeString(string section, string key, string noText)
-        {
-            var t = ReadIniData(section, key, "", IniFileName);
-            if (string.IsNullOrEmpty(t))
-            {
-                return noText;
-            }
-            return AESUtil.AESDecrypt(t);
-        }
-
         public static bool WriteIniInt(string section, string key, int value)
         {
             return WriteIniData(section, key, value.ToString(), IniFileName);
@@ -84,11 +74,6 @@ namespace UnlockServer
         public static bool WriteIniString(string section, string key, string value)
         {
             return WriteIniData(section, key, value, IniFileName);
-        }
-
-        public static bool WriteSafeString(string section, string key, string value)
-        {
-            return WriteIniData(section, key, AESUtil.AESEncrypt(value), IniFileName);
         }
 
         #region 读Ini文件

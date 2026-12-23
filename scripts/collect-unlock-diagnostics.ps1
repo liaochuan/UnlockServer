@@ -5,6 +5,11 @@
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host 'Administrator privileges are required: run this script from an elevated administrator PowerShell.' -ForegroundColor Red
+    exit 2
+}
 if (!$AppDirectory) {
     if (Test-Path (Join-Path $PSScriptRoot 'UnlockServer.exe')) {
         $AppDirectory = $PSScriptRoot
@@ -32,6 +37,13 @@ function File-Info([string]$path) {
         Version = $item.VersionInfo.FileVersion; SHA256 = $hash }
 }
 try {
+    @(
+        '日志与配置收集说明：',
+        '- 本脚本收集的应用日志应已脱敏（账号、蓝牙地址、手机 KeyId、异常详情不会输出原文）。',
+        '- 日志与配置/机密文件仅 SYSTEM/Administrators 可读；请以管理员身份运行 scripts/verify-ipc-acl.ps1 复核 ACL。',
+        '- 本脚本不读取或输出 unlockserver.ini、devices.json、secrets.dat、local.cred 等原始内容，仅收集元数据/白名单状态。',
+        '- 旧版本遗留日志可能尚未脱敏；本脚本不会删除任何日志，请管理员自行评估归档或清理旧日志。'
+    ) | Set-Content -LiteralPath (Join-Path $work 'logs-and-config-note.txt') -Encoding UTF8
     Save-Json 'environment.json' @{
         CollectedAt = (Get-Date).ToString('o'); OS = [Environment]::OSVersion.VersionString;
         OS64Bit = [Environment]::Is64BitOperatingSystem; Process64Bit = [Environment]::Is64BitProcess;
@@ -114,10 +126,15 @@ public static class UnlockDiagnosticSession {
         }
         $logDir = Join-Path $AppDirectory 'Logs'
         if (Test-Path -LiteralPath $logDir) {
+            # 应用日志应已由 LogHelper/LogRedactor 脱敏且 Logs 仅管理员可读；仅收集 ACL 元数据与最近日志尾部，不删除旧日志。
+            $logAcls = @()
+            try { $logAcls += 'Logs: ' + (Get-Acl -LiteralPath $logDir).Sddl } catch { Record-Error 'app-log-acl' $_ }
             $logs = Get-ChildItem -LiteralPath $logDir -File | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 2
             foreach ($log in $logs) {
+                try { $logAcls += ($log.Name + ': ' + (Get-Acl -LiteralPath $log.FullName).Sddl) } catch { Record-Error ('app-log-acl-' + $log.Name) $_ }
                 Get-Content -LiteralPath $log.FullName -Tail 1500 | Set-Content (Join-Path $work ('app-' + $log.Name)) -Encoding UTF8
             }
+            $logAcls | Set-Content -LiteralPath (Join-Path $work 'app-log-acl.txt') -Encoding UTF8
         }
     } catch { Record-Error 'logs' $_ }
     try {
@@ -142,6 +159,7 @@ public static class UnlockDiagnosticSession {
     $zip = Join-Path $OutputDirectory ('UnlockServer-diagnostics-' + $stamp + '.zip')
     Compress-Archive -Path (Join-Path $work '*') -DestinationPath $zip -Force
     Write-Output "Diagnostics saved: $zip"
+    Write-Output 'App logs are expected to be redacted and admin-only; raw INI/JSON/secrets are not collected. Old logs are not deleted.'
     Write-Output 'Please include the exact failure time and lock-screen message when sharing this ZIP.'
 } finally {
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }

@@ -1,10 +1,39 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using UnlockServer.Models;
 
 // This project deliberately replaces OS/UI side effects, not the production
 // UnlockManager / DeviceListViewModel logic under test.
+namespace Microsoft.Win32
+{
+    public enum SessionSwitchReason
+    {
+        SessionLogon,
+        SessionUnlock,
+        SessionLock,
+        ConsoleConnect,
+        ConsoleDisconnect,
+        RemoteConnect,
+        RemoteDisconnect,
+        SessionLogoff
+    }
+    public class SessionSwitchEventArgs : EventArgs
+    {
+        public SessionSwitchReason Reason { get; private set; }
+        public SessionSwitchEventArgs(SessionSwitchReason reason) { Reason = reason; }
+    }
+    public static class SystemEvents
+    {
+        public static event EventHandler<SessionSwitchEventArgs> SessionSwitch;
+        public static void Raise(SessionSwitchReason reason)
+        {
+            var handler = SessionSwitch;
+            if (handler != null) handler(null, new SessionSwitchEventArgs(reason));
+        }
+    }
+}
 namespace System.Windows
 {
     public class Application
@@ -52,24 +81,91 @@ namespace InTheHand.Net.Bluetooth
 }
 namespace UnlockServer
 {
-    public static class BluetoothDiscover { public static string NormalizeAddress(string address) => address; }
-    public static class LogHelper { public static void WriteLine(string message) { } }
-    public class SessionSwitchClass
+#if REGRESSION_TESTS
+    // Test-only IsTrustedAdminFile stand-in for the regression project.
+    // Production builds use the real implementation in IpcSecurity.cs. This
+    // double trusts only files under the regression test temp directories
+    // (Path.GetTempPath()/unlock-regression-*), never arbitrary files owned by
+    // the current non-admin user.
+    public static partial class IpcSecurity
     {
-        public bool IsLocked, isUnlockBySoft, isLockBySoft, dolocking, dounlocking;
-        public Action SessionLockAction, SessionUnlockAction, SessionConnectionChangedAction;
-        public void Close() { }
+        // 测试可标记某些路径为“当前普通用户属主/不可信”，用于验证调用方真正检查了信任结果。
+        // 返回 null 表示仍按回归临时目录规则判断，返回原因表示拒绝。
+        internal static Func<string, string> TestTrustDecision;
+
+        public static bool IsTrustedAdminFile(string path, out string reason)
+        {
+            reason = "";
+            try
+            {
+                if (string.IsNullOrWhiteSpace(path)) { reason = "路径为空"; return false; }
+                var full = Path.GetFullPath(path);
+                var tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(
+                    Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                if (!full.StartsWith(tempRoot + "unlock-regression-", StringComparison.OrdinalIgnoreCase))
+                {
+                    reason = "测试替身只信任回归测试临时目录";
+                    return false;
+                }
+                var decision = TestTrustDecision;
+                if (decision != null)
+                {
+                    var overrideReason = decision(full);
+                    if (overrideReason != null) { reason = overrideReason; return false; }
+                }
+                if (!File.Exists(full)) { reason = "文件不存在"; return false; }
+                var attrs = File.GetAttributes(full);
+                if ((attrs & FileAttributes.ReparsePoint) != 0) { reason = "重解析点"; return false; }
+                if ((attrs & FileAttributes.Directory) != 0) { reason = "是目录而不是文件"; return false; }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                reason = ex.GetType().Name;
+                return false;
+            }
+        }
+    }
+#endif
+    public static class BluetoothDiscover
+    {
+        // Mirrors production MAC normalization (uppercase) so tests catch logical phone addresses
+        // accidentally being normalized instead of preserved verbatim.
+        public static string NormalizeAddress(string address) => address?.Trim().ToUpperInvariant();
+    }
+    public static class LogHelper
+    {
+        public static readonly List<string> Lines = new List<string>();
+        public static void WriteLine(string message) { lock (Lines) Lines.Add(message ?? ""); }
     }
     public static class WanClient
     {
         public static int Locks, Unlocks, LockThread;
-        public static bool IsSessionLocked() => false;
+        public static bool SessionLocked;
+        public static uint CurrentSessionId = 7;
+        public static bool IsConfigValid = true;
+        public static bool UnlockResult = true;
+        public static string UnlockError;
+        public static bool IsSessionLocked() => SessionLocked;
         public static void LockPc() { Locks++; LockThread = Environment.CurrentManagedThreadId; }
-        public static bool UnlockPc() { Unlocks++; return true; }
-        public static bool isConfigVal() => true;
+        public static bool TryUnlockRemote(out bool ok, out string error)
+        {
+            Unlocks++;
+            ok = UnlockResult;
+            error = ok ? null : (UnlockError ?? "synthetic remote unlock failure");
+            return true;
+        }
+        public static bool isConfigVal() => IsConfigValid;
     }
-    public static class LocalUnlock
+    public static partial class LocalUnlock
     {
+        // Only used by the linked credential logic; tests never resolve a real account.
+        public static void ResolveIdentity(string usernameOverride, out string domain, out string username, out string sid)
+        {
+            domain = ".";
+            username = string.IsNullOrWhiteSpace(usernameOverride) ? "synthetic-user" : usernameOverride;
+            sid = "";
+        }
         public static bool ClickUnlock, Available, UnlockResult = true;
         public static uint ClickSession = 7;
         public static uint? RequestedSession, HintSession;
@@ -137,6 +233,9 @@ namespace UnlockServer.Services
         public readonly HashSet<string> Maintained = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public int Users, BluetoothType, ScanSilenceSeconds;
         public bool Stall, IsRefreshing, Connected;
+        public int ReloadPhoneKeysCalls;
+        public bool AllowLegacyPhoneBeacon;
+        public bool PhoneKeyLoadFailed { get; set; }
         public bool IsScanning => Users > 0;
         public void AddScanUser(bool discovery = false) { Users++; }
         public void RemoveScanUser(bool discovery = false) { Users--; }
@@ -145,8 +244,20 @@ namespace UnlockServer.Services
         {
             Maintained.Clear();
             if (addresses != null)
-                foreach (var address in addresses) Maintained.Add(address);
+                foreach (var address in addresses)
+                {
+                    if (IsLogicalOrVirtual(address)) continue;
+                    Maintained.Add(address);
+                }
         }
+        private static bool IsLogicalOrVirtual(string address)
+        {
+            if (string.IsNullOrEmpty(address)) return false;
+            if (address.StartsWith("phone:", StringComparison.OrdinalIgnoreCase)) return true;
+            return address.StartsWith("02:55:4C", StringComparison.OrdinalIgnoreCase) ||
+                address.StartsWith("02:55:4c", StringComparison.OrdinalIgnoreCase);
+        }
+        public void ReloadPhoneKeys() { ReloadPhoneKeysCalls++; }
         public bool IsAddressConnected(string address) => Connected;
         public bool LooksLikeScanStall() => Stall && !Connected;
         public List<BluetoothDeviceModel> GetDevices() => new List<BluetoothDeviceModel>(Devices);

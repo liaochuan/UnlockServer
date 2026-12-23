@@ -18,14 +18,16 @@ namespace UnlockServer.Views
         public int SelectedBluetoothType { get; private set; }
 
         public DeviceListWindow(int bluetoothType = 1, string initialAddress = "",
-            int presenceTimeout = BluetoothDeviceModel.MinimumPresenceTimeoutSeconds)
+            int presenceTimeout = BluetoothDeviceModel.MinimumPresenceTimeoutSeconds,
+            Action<BoundDevice> onPhonePaired = null)
         {
             InitializeComponent();
 
             // 从地址中提取纯 MAC 地址
             var pureAddress = ExtractAddress(initialAddress);
 
-            _viewModel = new DeviceListViewModel(bluetoothType, pureAddress, presenceTimeout);
+            _viewModel = new DeviceListViewModel(bluetoothType, pureAddress, presenceTimeout,
+                onPhonePaired: onPhonePaired);
             DataContext = _viewModel;
 
             _viewModel.OnDeviceSelected += ViewModel_OnDeviceSelected;
@@ -74,6 +76,37 @@ namespace UnlockServer.Views
         {
             DialogResult = false;
             Close();
+        }
+
+        private void PairPhoneCodeBox_PasswordChanged(object sender, RoutedEventArgs e)
+        {
+            if (_viewModel != null)
+                _viewModel.PhonePairCode = PairPhoneCodeBox.Password;
+        }
+
+        private void PairPhoneButton_Click(object sender, RoutedEventArgs e)
+        {
+            string error;
+            if (_viewModel.TryPairPhoneBeacon(_viewModel.PhonePairLabel, PairPhoneCodeBox.Password, out error))
+            {
+                // 成功后立即清空输入框，不在界面保留完整配对码。
+                PairPhoneCodeBox.Clear();
+                _viewModel.PhonePairCode = "";
+                _viewModel.PairingStatusText = string.IsNullOrEmpty(_viewModel.LastPairedDevice?.Name)
+                    ? "已配对并添加手机设备"
+                    : "已配对并添加：" + _viewModel.LastPairedDevice.Name;
+                RefreshDeviceListSafe();
+            }
+            else
+            {
+                // 错误信息由 ViewModel 生成，不含完整配对码/密钥。
+                _viewModel.PairingStatusText = error;
+            }
+        }
+
+        private void RefreshDeviceListSafe()
+        {
+            try { _viewModel.StartScanning(); } catch { }
         }
 
         /// <summary>

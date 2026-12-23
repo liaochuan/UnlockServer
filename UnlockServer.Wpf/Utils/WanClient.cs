@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using UnlockServer.Services;
 
 namespace UnlockServer
 {
@@ -11,8 +12,9 @@ namespace UnlockServer
     {
         private static string ip = "127.0.0.1";
         private static int port = -1;
-        private static string username = "";
-        private static string pd = "";
+        private static bool hasCredentials = false;
+        private static string tlsSpkiPinSha256 = "";
+        private static RemoteProtocolMode remoteProtocolMode = RemoteProtocolMode.Legacy;
 
         #region Win32 API
 
@@ -145,11 +147,11 @@ namespace UnlockServer
         /// </summary>
         public static bool isConfigVal()
         {
-            return !string.IsNullOrEmpty(ip) && port > 0 && !string.IsNullOrEmpty(username) && !string.IsNullOrEmpty(pd);
+            return !string.IsNullOrEmpty(ip) && port > 0 && hasCredentials;
         }
 
         /// <summary>
-        /// 仅探测解锁服务端口是否可连，不发送凭据。
+        /// 仅探测解锁服务端口并完成 TLS 证书校验，不发送凭据。
         /// </summary>
         public static bool TestServer(out string message)
         {
@@ -162,42 +164,92 @@ namespace UnlockServer
                     return false;
                 }
 
-                using (var client = new System.Net.Sockets.TcpClient())
+                string error;
+                if (!SslTcpClient.TestTls(ip, port, tlsSpkiPinSha256, out error))
                 {
-                    var ar = client.BeginConnect(ip, port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(2000))
-                    {
-                        message = $"无法连接 {ip}:{port}，请先启动远程解锁服务";
-                        return false;
-                    }
-                    client.EndConnect(ar);
+                    message = "TLS 校验失败: " + (string.IsNullOrEmpty(error) ? "无法建立安全连接" : error);
+                    return false;
                 }
 
-                message = $"已连接到 {ip}:{port}";
+                message = string.IsNullOrEmpty(tlsSpkiPinSha256)
+                    ? "TLS 校验通过"
+                    : "TLS 校验通过（已使用证书固定）";
                 return true;
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                message = $"连接失败: {ex.Message}";
+                message = "连接失败";
                 return false;
             }
         }
 
         /// <summary>
-        /// 重新加载配置
+        /// 重新加载配置：非敏感项读 INI，远程凭据与 TLS pin 读 SecretStore；
+        /// 密码仅在内存中短暂读取，不保存到静态字段或日志。
         /// </summary>
         public static void reloadConfig()
         {
             try
             {
-                ip = OperateIniFile.ReadSafeString("setting", "ip", ip);
-                port = int.Parse(OperateIniFile.ReadSafeString("setting", "pt", "2084"));
-                username = OperateIniFile.ReadSafeString("setting", "us", "");
-                pd = OperateIniFile.ReadSafeString("setting", "pd", "");
+                ip = OperateIniFile.ReadIniString("setting", "ip", ip);
+                if (!int.TryParse(OperateIniFile.ReadIniString("setting", "pt", "2084"), out int loadedPort))
+                    loadedPort = 0;
+                port = loadedPort;
+
+                var secrets = new SecretStore().Load();
+                hasCredentials = !string.IsNullOrEmpty(secrets.ServerUsername) &&
+                    !string.IsNullOrEmpty(secrets.ServerPassword);
+                tlsSpkiPinSha256 = (secrets.TlsSpkiPinSha256 ?? "").Trim();
+                remoteProtocolMode = RemoteUnlockProtocol.ParseMode(
+                    OperateIniFile.ReadIniString("setting", "protocolmode", RemoteUnlockProtocol.LegacyModeSetting));
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"重新加载配置失败: {ex.Message}");
+                hasCredentials = false;
+                port = 0;
+                tlsSpkiPinSha256 = "";
+                remoteProtocolMode = RemoteProtocolMode.Legacy;
+                LogHelper.WriteLine($"重新加载配置失败: {ex.GetType().Name}");
+            }
+        }
+
+        /// <summary>
+        /// 尝试远程解锁。返回值表示是否已配置并发起尝试，ok 为解锁结果，error 为通用失败原因。
+        /// </summary>
+        public static bool TryUnlockRemote(out bool ok, out string error)
+        {
+            ok = false;
+            error = null;
+            if (!isConfigVal())
+            {
+                error = "远程解锁未配置";
+                return false;
+            }
+            try
+            {
+                if (string.IsNullOrEmpty(ip) || port <= 0 || !hasCredentials)
+                {
+                    error = "远程解锁未配置";
+                    return false;
+                }
+                var secrets = new SecretStore().Load();
+                string loadedUsername = secrets.ServerUsername ?? "";
+                string loadedPassword = secrets.ServerPassword ?? "";
+                if (string.IsNullOrEmpty(loadedUsername) || string.IsNullOrEmpty(loadedPassword))
+                {
+                    error = "远程解锁配置不完整";
+                    return false;
+                }
+                ok = UnlockPc(ip, port, loadedUsername, loadedPassword);
+                loadedPassword = null;
+                if (!ok) error = "远程解锁失败";
+                return true;
+            }
+            catch (Exception)
+            {
+                error = "远程解锁失败: 读取配置异常";
+                LogHelper.WriteLine("解锁电脑失败: 读取配置异常");
+                return false;
             }
         }
 
@@ -206,37 +258,19 @@ namespace UnlockServer
         /// </summary>
         public static bool UnlockPc()
         {
-            try
-            {
-                if (string.IsNullOrEmpty(ip) || port == -1 ||
-                    string.IsNullOrEmpty(username) || string.IsNullOrEmpty(pd))
-                {
-                    return false;
-                }
-                return UnlockPc(ip, port, username, pd);
-            }
-            catch (Exception ex)
-            {
-                LogHelper.WriteLine($"解锁电脑失败: {ex.Message}");
-                return false;
-            }
+            TryUnlockRemote(out var ok, out _);
+            return ok;
         }
 
         /// <summary>
-        /// 解锁电脑（带参数）
+        /// 解锁电脑（带参数）。
+        /// RemoteProtocolMode 为 legacy（默认）时兼容旧服务端，保留本地会话判定；
+        /// 为 v2 时必须校验响应 nonce/ts/ok，且不参考本地会话状态，失败不降级。
         /// </summary>
         public static bool UnlockPc(string ip, int port, string username, string pwd)
         {
-            try
-            {
-                var data = "{\"oriMac\":\"\",\"username\":\"" + username + "\",\"passwd\":\"" + pwd + "\"}";
-                return SslTcpClient.RunClient(ip, port, data);
-            }
-            catch (Exception ex)
-            {
-                LogHelper.WriteLine($"解锁电脑失败: {ex.Message}");
-                return false;
-            }
+            return RemoteUnlockProtocol.ExecuteUnlock(remoteProtocolMode, ip, port, username, pwd,
+                tlsSpkiPinSha256, IsSessionLocked, out _);
         }
 
         /// <summary>
@@ -288,7 +322,7 @@ namespace UnlockServer
                 if (flags == 0) return true;
                 if (flags == 1) return false;
             }
-            catch (Exception ex) { LogHelper.WriteLine($"检查会话 {sessionId} 锁定状态失败: {ex.Message}"); }
+            catch (Exception ex) { LogHelper.WriteLine($"检查会话 {sessionId} 锁定状态失败: {LogRedactor.ForException(ex)}"); }
             finally { if (infoBuffer != IntPtr.Zero) WTSFreeMemory(infoBuffer); }
             return null;
         }

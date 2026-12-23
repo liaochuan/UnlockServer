@@ -19,6 +19,8 @@ namespace UnlockServer.ViewModels
         #region 字段
 
         private readonly BluetoothService _bluetoothService;
+        private readonly PhoneKeyStore _phoneKeyStore;
+        private readonly Action<BoundDevice> _onPhonePaired;
         private readonly DispatcherTimer _refreshTimer;
         private readonly int _presenceTimeout;
         private bool _disposed;
@@ -30,7 +32,10 @@ namespace UnlockServer.ViewModels
         private string _searchText = "";
         private string _selectedAddress;
         private string _manualAddress = "";
-        private string _scanHint = "手机解锁广播请搜索 UnlockPhone-XXXX 或 02:55:4C 开头的地址；手表/手环搜不到时：断开与手机的蓝牙，打开可被发现或心率广播，也可手动输入 MAC。";
+        private string _scanHint = "手机认证广播请先在下方输入名称与配对码完成配对（配对后显示「解锁广播」）；手表/手环搜不到时：断开与手机的蓝牙，打开可被发现或心率广播，也可手动输入 MAC。旧版 UnlockPhone-XXXX / 02:55:4C 广播默认禁用。";
+        private string _phonePairLabel = "";
+        private string _phonePairCode = "";
+        private string _pairingStatusText = "";
 
         // 排序防抖
         private DateTime _lastSortTime = DateTime.MinValue;
@@ -148,6 +153,27 @@ namespace UnlockServer.ViewModels
             set => SetProperty(ref _selectedAddress, value);
         }
 
+        public string PhonePairLabel
+        {
+            get => _phonePairLabel;
+            set => SetProperty(ref _phonePairLabel, value);
+        }
+
+        public string PhonePairCode
+        {
+            get => _phonePairCode;
+            set => SetProperty(ref _phonePairCode, value);
+        }
+
+        public string PairingStatusText
+        {
+            get => _pairingStatusText;
+            set => SetProperty(ref _pairingStatusText, value);
+        }
+
+        /// <summary>最近一次成功配对的设备（不含密钥/配对码）。</summary>
+        public BoundDevice LastPairedDevice { get; private set; }
+
         #endregion
 
         #region 命令
@@ -155,18 +181,22 @@ namespace UnlockServer.ViewModels
         public ICommand SelectCommand { get; }
         public ICommand RefreshCommand { get; }
         public ICommand UseManualAddressCommand { get; }
+        public ICommand PairPhoneBeaconCommand { get; }
 
         #endregion
 
         #region 构造函数
 
         public DeviceListViewModel(int initialBluetoothType = 1, string initialAddress = "",
-            int presenceTimeout = BluetoothDeviceModel.MinimumPresenceTimeoutSeconds)
+            int presenceTimeout = BluetoothDeviceModel.MinimumPresenceTimeoutSeconds,
+            PhoneKeyStore phoneKeyStore = null, Action<BoundDevice> onPhonePaired = null)
         {
             _devices = new ObservableCollection<BluetoothDeviceModel>();
             _bluetoothType = initialBluetoothType;
             _selectedAddress = initialAddress;
             _presenceTimeout = presenceTimeout;
+            _phoneKeyStore = phoneKeyStore ?? new PhoneKeyStore();
+            _onPhonePaired = onPhonePaired;
 
             _bluetoothService = BluetoothService.Shared;
             // 初始化定时器
@@ -180,11 +210,106 @@ namespace UnlockServer.ViewModels
             SelectCommand = new RelayCommand(SelectDevice, CanSelectDevice);
             RefreshCommand = new RelayCommand(_ => RestartScanning());
             UseManualAddressCommand = new RelayCommand(UseManualAddress);
+            PairPhoneBeaconCommand = new RelayCommand(_ =>
+            {
+                string error;
+                if (!TryPairPhoneBeacon(PhonePairLabel, PhonePairCode, out error))
+                    PairingStatusText = error;
+            });
         }
 
         #endregion
 
         #region 公共方法
+
+        /// <summary>
+        /// 配对手机 v2 认证广播：验证 32 位十六进制配对码、查重并保存到管理员加密密钥库，
+        /// 创建逻辑地址 phone:&lt;KeyId&gt; 的 BoundDevice（BLE、启用、不保持连接），通知蓝牙服务重载。
+        /// 密钥重载或设备持久化回调失败时回滚本次新增密钥（不删除既有重复密钥）；
+        /// 错误信息不回显配对码或密钥，并引导管理员修复/重新配对。
+        /// </summary>
+        public bool TryPairPhoneBeacon(string label, string pairingCode, out string error)
+        {
+            error = "";
+            string trimmedLabel = (label ?? "").Trim();
+            if (trimmedLabel.Length == 0)
+            {
+                error = "请输入设备名称";
+                PairingStatusText = error;
+                return false;
+            }
+
+            PairedPhone phone;
+            if (!_phoneKeyStore.TryAdd(trimmedLabel, pairingCode ?? "", out phone, out error))
+            {
+                if (string.IsNullOrEmpty(error)) error = "配对失败";
+                PairingStatusText = error;
+                return false;
+            }
+
+            var paired = new BoundDevice
+            {
+                Name = phone.Label,
+                Address = "phone:" + phone.KeyId,
+                BluetoothType = 2,
+                Enabled = true,
+                MaintainConnection = false
+            };
+
+            _bluetoothService.ReloadPhoneKeys();
+            if (_bluetoothService.PhoneKeyLoadFailed)
+            {
+                bool rolledBack = RollbackNewlyAddedKey(phone.KeyId);
+                error = ConfigNotice.BuildPhoneKeyLoadFailureNotice() +
+                    (rolledBack ? " 本次配对密钥已回滚，请修复后重新配对。" : " 本次配对密钥回滚未确认，请管理员手工检查密钥库。");
+                PairingStatusText = error;
+                return false;
+            }
+
+            try
+            {
+                _onPhonePaired?.Invoke(new BoundDevice
+                {
+                    Name = paired.Name,
+                    Address = paired.Address,
+                    BluetoothType = paired.BluetoothType,
+                    Enabled = paired.Enabled,
+                    MaintainConnection = paired.MaintainConnection
+                });
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine("保存配对绑定设备失败: " + ex.GetType().Name);
+                bool rolledBack = RollbackNewlyAddedKey(phone.KeyId);
+                error = rolledBack
+                    ? "保存配对设备失败，已回滚本次配对密钥；请以管理员身份检查配置权限后重试。"
+                    : "保存配对设备失败且配对密钥回滚未确认；请管理员检查密钥库后重新配对。";
+                PairingStatusText = error;
+                return false;
+            }
+
+            LastPairedDevice = paired;
+            PhonePairCode = "";
+            PairingStatusText = "已配对并添加：" + paired.DisplayName;
+            OnPropertyChanged(nameof(LastPairedDevice));
+            return true;
+        }
+
+        /// <summary>只删除本次刚新增的 KeyId，随后重载验证器；回滚失败只记录异常类型。</summary>
+        private bool RollbackNewlyAddedKey(string keyId)
+        {
+            bool removed = false;
+            try
+            {
+                removed = !string.IsNullOrEmpty(keyId) && _phoneKeyStore.Remove(keyId);
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine("回滚手机配对密钥失败: " + ex.GetType().Name);
+            }
+            _bluetoothService.ReloadPhoneKeys();
+            return removed;
+        }
 
         public void StartScanning()
         {
@@ -197,7 +322,7 @@ namespace UnlockServer.ViewModels
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"启动扫描失败: {ex.Message}");
+                LogHelper.WriteLine($"启动扫描失败: {LogRedactor.ForException(ex)}");
                 MessageDialog.ShowError("启动蓝牙扫描失败！");
             }
         }
@@ -213,7 +338,7 @@ namespace UnlockServer.ViewModels
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"停止扫描失败: {ex.Message}");
+                LogHelper.WriteLine($"停止扫描失败: {LogRedactor.ForException(ex)}");
             }
         }
 

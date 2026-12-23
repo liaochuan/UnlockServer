@@ -53,6 +53,15 @@ namespace UnlockServer.Services
         /// 设备丢失事件
         /// </summary>
         event EventHandler<string> DeviceLost;
+
+        /// <summary>重新加载手机认证广播配对密钥库（失败时 fail closed 清空已加载密钥）。</summary>
+        void ReloadPhoneKeys();
+
+        /// <summary>最近一次重载手机密钥库是否失败；失败时认证广播已 fail closed 禁用。</summary>
+        bool PhoneKeyLoadFailed { get; }
+
+        /// <summary>是否临时兼容旧版未认证 USP1 固定地址广播（默认 false）。</summary>
+        bool AllowLegacyPhoneBeacon { get; set; }
     }
 }
 

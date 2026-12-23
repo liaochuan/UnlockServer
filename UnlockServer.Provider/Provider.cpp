@@ -3,12 +3,14 @@
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <bcrypt.h>
 #include <dpapi.h>
 #include <credentialprovider.h>
 #include <ntsecapi.h>
 #include <strsafe.h>
 #include <shlguid.h>
 #include <shlwapi.h>
+#include <stdlib.h>
 #include <new>
 #include <string>
 
@@ -19,6 +21,7 @@
 #pragma comment(lib, "secur32.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
@@ -33,6 +36,7 @@ static const wchar_t kProviderKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\{A31E8C27-9B14-4F6D-8E52-1C7A9D04E6B3}";
 static const wchar_t kEventName[] = L"Global\\UnlockServer.UnlockPulse";
 static const wchar_t kCredPath[] = L"C:\\ProgramData\\UnlockServer\\local.cred";
+static const wchar_t kCredEntropyPath[] = L"C:\\ProgramData\\UnlockServer\\cred.entropy";
 static DWORD CurrentSessionId()
 {
     DWORD id = 0xFFFFFFFF;
@@ -107,22 +111,72 @@ static HBITMAP CreateTileBitmap()
     return bmp;
 }
 
+static bool IsTrustedAdminSid(PSID sid);
+
 static void ProvLog(const char* msg)
 {
-    // provider.log 由 SYSTEM 创建，目录收紧后需显式给 Users 读，便于诊断脚本收集。
+    // provider.log 仅允许 SYSTEM/Administrators 完全控制；不再给 Users/Authenticated Users 只读。
+    // 打开或新建后都重设受保护 DACL：旧版含 OW/附加写或 AU 只读 ACE 的 provider.log 会被收紧；
+    // 只接受非重解析、非目录、属主为 SYSTEM/Administrators 的日志文件，绝不跟随重解析点。
     PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1, &sd, nullptr))
+        return;
     SECURITY_ATTRIBUTES sa = {};
-    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;FR;;;AU)", SDDL_REVISION_1, &sd, nullptr))
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+
+    HANDLE h = CreateFileW(kLogPath, FILE_APPEND_DATA | READ_CONTROL | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        &sa, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
     {
-        sa.nLength = sizeof(sa);
-        sa.lpSecurityDescriptor = sd;
-        sa.bInheritHandle = FALSE;
+        DWORD openError = GetLastError();
+        if (openError == ERROR_FILE_NOT_FOUND || openError == ERROR_PATH_NOT_FOUND)
+        {
+            h = CreateFileW(kLogPath, FILE_APPEND_DATA | READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                &sa, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        }
     }
-    HANDLE h = CreateFileW(kLogPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        sa.lpSecurityDescriptor ? &sa : nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    bool ready = false;
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        FILE_ATTRIBUTE_TAG_INFO tag = {};
+        if (GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+            (tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0)
+        {
+            PSID owner = nullptr;
+            PSECURITY_DESCRIPTOR fileSd = nullptr;
+            if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                    &owner, nullptr, nullptr, nullptr, &fileSd) == ERROR_SUCCESS &&
+                owner && IsTrustedAdminSid(owner))
+            {
+                BOOL present = FALSE;
+                BOOL defaulted = FALSE;
+                PACL dacl = nullptr;
+                if (GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) &&
+                    present && dacl &&
+                    SetSecurityInfo(h, SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS)
+                {
+                    ready = true;
+                }
+            }
+            if (fileSd) LocalFree(fileSd);
+        }
+    }
     if (sd) LocalFree(sd);
     if (h == INVALID_HANDLE_VALUE) return;
+    if (!ready)
+    {
+        CloseHandle(h);
+        return;
+    }
+
     SYSTEMTIME st;
     GetLocalTime(&st);
     char line[512];
@@ -145,48 +199,248 @@ static void SafeRelease(IUnknown** pp)
     }
 }
 
+// 事件仅允许 SYSTEM 与 Administrators 完全访问；创建后无条件重设 DACL，
+// 以便收紧旧版本已存在的宽松事件。
 static HANDLE CreatePulseEvent()
 {
-    SECURITY_DESCRIPTOR sd;
-    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
-    SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE);
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), &sd, FALSE };
-    return CreateEventW(&sa, FALSE, FALSE, kEventName);
-}
-
-// IPC 目录允许 BuiltinUsers 写入（多用户共享），因此必须校验文件属主：
-// 只接受 SYSTEM、Administrators 或本次要登录的账户，挡住同机其他用户伪造请求。
-static bool IsTrustedIpcOwner(const std::wstring& path, const wchar_t* expectedSid)
-{
-    HANDLE h = CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-
-    PSID owner = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
-    bool trusted = false;
-    if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
-            &owner, nullptr, nullptr, nullptr, &sd) == ERROR_SUCCESS && owner)
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &sd, nullptr))
+        return nullptr;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), sd, FALSE };
+    HANDLE h = CreateEventW(&sa, FALSE, FALSE, kEventName);
+    if (h != nullptr)
     {
-        LPWSTR sidText = nullptr;
-        if (ConvertSidToStringSidW(owner, &sidText) && sidText)
+        BOOL daclPresent = FALSE;
+        BOOL daclDefaulted = FALSE;
+        PACL dacl = nullptr;
+        bool ok = GetSecurityDescriptorDacl(sd, &daclPresent, &dacl, &daclDefaulted) &&
+            daclPresent && dacl != nullptr &&
+            SetSecurityInfo(h, SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS;
+        if (!ok)
         {
-            trusted = _wcsicmp(sidText, L"S-1-5-18") == 0
-                || _wcsicmp(sidText, L"S-1-5-32-544") == 0
-                || (expectedSid && *expectedSid && _wcsicmp(sidText, expectedSid) == 0);
-            LocalFree(sidText);
+            CloseHandle(h);
+            h = nullptr;
         }
     }
-    if (sd) LocalFree(sd);
+    LocalFree(sd);
+    return h;
+}
+
+static bool IsTrustedAdminSid(PSID sid)
+{
+    if (!sid || !IsValidSid(sid)) return false;
+    LPWSTR text = nullptr;
+    bool trusted = false;
+    if (ConvertSidToStringSidW(sid, &text) && text)
+    {
+        trusted = _wcsicmp(text, L"S-1-5-18") == 0 || _wcsicmp(text, L"S-1-5-32-544") == 0;
+        LocalFree(text);
+    }
+    return trusted;
+}
+
+static bool DaclAllowsOnlyAdminWrites(PACL dacl)
+{
+    if (!dacl) return false;
+    ACL_SIZE_INFORMATION info = {};
+    if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation)) return false;
+    const DWORD writeMask =
+        FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD |
+        FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    for (DWORD i = 0; i < info.AceCount; i++)
+    {
+        void* raw = nullptr;
+        if (!GetAce(dacl, i, &raw) || !raw) return false;
+        const ACE_HEADER* header = (const ACE_HEADER*)raw;
+        if (header->AceType == ACCESS_ALLOWED_ACE_TYPE)
+        {
+            const ACCESS_ALLOWED_ACE* ace = (const ACCESS_ALLOWED_ACE*)raw;
+            if ((ace->Mask & writeMask) == 0) continue;
+            PSID sid = (PSID)&ace->SidStart;
+            if (!IsTrustedAdminSid(sid)) return false;
+            continue;
+        }
+        if (header->AceType == ACCESS_DENIED_ACE_TYPE ||
+            header->AceType == SYSTEM_AUDIT_ACE_TYPE ||
+            header->AceType == SYSTEM_ALARM_ACE_TYPE ||
+            header->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE ||
+            header->AceType == SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE ||
+            header->AceType == SYSTEM_SCOPED_POLICY_ID_ACE_TYPE)
+            continue;
+        return false; // 未知或对象/回调 Allow ACE 一律拒绝
+    }
+    return true;
+}
+
+// 文件/目录通用校验：非重解析、类型匹配、属主 SYSTEM/Administrators、
+// DACL 中任何非上述 SID 的写/删除/改权限/取得所有权 Allow ACE 均拒绝。
+static bool ValidateTrustedIpcObject(const std::wstring& path, bool expectDirectory)
+{
+    if (path.empty()) return false;
+    HANDLE h = CreateFileW(path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    bool trusted = false;
+    FILE_ATTRIBUTE_TAG_INFO tag = {};
+    if (GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+        (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+        (((tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) == expectDirectory))
+    {
+        PSID owner = nullptr;
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &owner, nullptr, &dacl, nullptr, &sd) == ERROR_SUCCESS &&
+            owner && dacl && IsTrustedAdminSid(owner) && DaclAllowsOnlyAdminWrites(dacl))
+            trusted = true;
+        if (sd) LocalFree(sd);
+    }
     CloseHandle(h);
     return trusted;
 }
 
+static std::wstring ParentDirectory(const std::wstring& path)
+{
+    size_t end = path.size();
+    while (end > 0 && (path[end - 1] == L'\\' || path[end - 1] == L'/')) end--;
+    if (end == 0) return L"";
+    size_t pos = path.find_last_of(L"\\/", end - 1);
+    if (pos == std::wstring::npos) return L"";
+    if (pos == 2 && path.size() >= 3 && path[1] == L':') return path.substr(0, 3);
+    if (pos == 0) return L"";
+    return path.substr(0, pos);
+}
+
+static bool IsTrustedIpcDirectory(const std::wstring& path)
+{
+    return !path.empty() && ValidateTrustedIpcObject(path, true);
+}
+
+// IPC 文件安全校验：文件本身与所在目录都必须非重解析、属主为 SYSTEM/Administrators、
+// 且 DACL 不含非上述 SID 的写/删除/改权限/取得所有权 Allow ACE。
+static bool IsTrustedIpcFile(const std::wstring& path)
+{
+    if (path.empty()) return false;
+    if (!ValidateTrustedIpcObject(path, false)) return false;
+    std::wstring parent = ParentDirectory(path);
+    return !parent.empty() && ValidateTrustedIpcObject(parent, true);
+}
+
+static bool IpcPathExists(const std::wstring& path)
+{
+    if (path.empty()) return false;
+    HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
+}
+
+static bool DeleteTrustedIpcFile(const std::wstring& path)
+{
+    if (!IsTrustedIpcFile(path)) return false;
+    return DeleteFileW(path.c_str()) != FALSE;
+}
+
+static bool ReadCredentialEntropy(const wchar_t* path, BYTE* outEntropy)
+{
+    if (!path || !outEntropy) return false;
+    SecureZeroMemory(outEntropy, 32);
+    if (!*path || !IsTrustedIpcFile(path)) return false;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    bool ok = false;
+    FILE_ATTRIBUTE_TAG_INFO tag = {};
+    LARGE_INTEGER sz = {};
+    if (GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+        (tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0 &&
+        GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= 64)
+    {
+        BYTE buffer[64] = {};
+        DWORD want = (DWORD)sz.QuadPart;
+        DWORD read = 0;
+        if (ReadFile(h, buffer, want, &read, nullptr) && read == want && read == 32)
+        {
+            CopyMemory(outEntropy, buffer, 32);
+            ok = true;
+        }
+        SecureZeroMemory(buffer, sizeof(buffer));
+    }
+    CloseHandle(h);
+    if (!ok) SecureZeroMemory(outEntropy, 32);
+    return ok;
+}
+
+static bool IsLowerHexNonce32(const char* value)
+{
+    if (!value) return false;
+    for (int i = 0; i < 32; i++)
+    {
+        char c = value[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return value[32] == 0;
+}
+
+static bool NewNonce32(char out[33])
+{
+    if (!out) return false;
+    out[0] = 0;
+    BYTE bytes[16] = {};
+    NTSTATUS status = BCryptGenRandom(nullptr, bytes, (ULONG)sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (status != 0)
+    {
+        SecureZeroMemory(bytes, sizeof(bytes));
+        return false;
+    }
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 16; i++)
+    {
+        out[i * 2] = hex[(bytes[i] >> 4) & 0xF];
+        out[i * 2 + 1] = hex[bytes[i] & 0xF];
+    }
+    out[32] = 0;
+    SecureZeroMemory(bytes, sizeof(bytes));
+    return true;
+}
+
+// 从 "<ticks>|<nonce32hex>" 文本中读取 32 位小写 hex nonce；严格拒绝空白/额外分隔符/旧格式。
+static bool ReadNonceToken(const char* raw, char* outNonce)
+{
+    if (outNonce) outNonce[0] = 0;
+    if (!raw || !outNonce) return false;
+    const char* sep = strchr(raw, '|');
+    if (!sep || sep == raw) return false;
+    if (strchr(sep + 1, '|') != nullptr) return false;
+    if (!IsLowerHexNonce32(sep + 1)) return false;
+    for (const char* p = raw; p < sep; p++)
+        if (*p < '0' || *p > '9') return false;
+    memcpy(outNonce, sep + 1, 33);
+    return true;
+}
+
 static bool ReadUtf8File(const wchar_t* path, char* buf, DWORD bufSize)
 {
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!path || !buf || bufSize < 2) return false;
+    if (!IsTrustedIpcFile(path)) return false;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
+    FILE_ATTRIBUTE_TAG_INFO tag = {};
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) ||
+        (tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+    {
+        CloseHandle(h);
+        return false;
+    }
     DWORD read = 0;
     BOOL ok = ReadFile(h, buf, bufSize - 1, &read, nullptr);
     CloseHandle(h);
@@ -195,22 +449,23 @@ static bool ReadUtf8File(const wchar_t* path, char* buf, DWORD bufSize)
     return read > 0;
 }
 
-static bool IsUnlockRequested(unsigned long long* token = nullptr)
-{
-    char raw[64] = {};
-    if (!ReadUtf8File(kReqPath.c_str(), raw, sizeof(raw))) return false;
-    unsigned long long ticks = 0;
-    if (sscanf_s(raw, "%llu", &ticks) != 1 || ticks == 0) return false;
+static unsigned long long NowDotNetTicks();
 
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    ULARGE_INTEGER now;
-    now.LowPart = ft.dwLowDateTime;
-    now.HighPart = ft.dwHighDateTime;
-    const unsigned long long epochDiff = 504911232000000000ULL;
-    unsigned long long nowTicks = now.QuadPart + epochDiff;
-    if (nowTicks < ticks || nowTicks - ticks >= 20ULL * 10000000ULL) return false;
-    if (token) *token = ticks;
+static bool IsUnlockRequested(char* nonceOut = nullptr)
+{
+    char raw[128] = {};
+    if (!ReadUtf8File(kReqPath.c_str(), raw, sizeof(raw))) return false;
+    char nonce[33] = {};
+    if (!ReadNonceToken(raw, nonce)) return false;
+    char* end = nullptr;
+    unsigned long long ticks = _strtoui64(raw, &end, 10);
+    const char* sep = strchr(raw, '|');
+    if (!end || end != sep || ticks == 0) return false;
+    unsigned long long nowTicks = NowDotNetTicks();
+    const unsigned long long futureTolerance = 1ULL * 10000000ULL;
+    if (ticks > nowTicks && ticks - nowTicks > futureTolerance) return false;
+    if (ticks <= nowTicks && nowTicks - ticks >= 20ULL * 10000000ULL) return false;
+    if (nonceOut) memcpy(nonceOut, nonce, 33);
     return true;
 }
 
@@ -357,60 +612,51 @@ static void PulseUnlock()
     CloseHandle(h);
 }
 
-// 会话用户 SID：Provider 写出的 now/cancel/hint/result 需要让该用户读取，
-// 目录收紧后这些文件默认只有 SYSTEM/Administrators 可访问。
-static wchar_t g_sessionSid[256] = {};
-
-// 以受限 DACL 创建文件：SYSTEM/Administrators 完全控制，可选再授予一个 SID 指定权限。
-// rights 为 SDDL 权限串（如 L"FRSD" = 泛读 + 删除）。
-static bool WriteTextFileSddl(const wchar_t* path, const char* text, const wchar_t* sid, const wchar_t* rights)
+// Provider 写出的 IPC 文件仅授予 SYSTEM/Administrators 完全控制；
+// 已有文件必须是非重解析的可信文件，写入前后都校验安全描述符与父目录。
+static bool WriteTextFileSddl(const wchar_t* path, const char* text)
 {
-    std::wstring sddl = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)";
-    const wchar_t* aclSid = (sid && *sid) ? sid : L"AU";
-    if (rights && *rights)
-        sddl += std::wstring(L"(A;;") + rights + L";;;" + aclSid + L")";
-
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    SECURITY_ATTRIBUTES sa = {};
-    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr))
+    if (!path || !text) return false;
+    std::wstring target(path);
+    std::wstring parent = ParentDirectory(target);
+    if (parent.empty() || !IsTrustedIpcDirectory(parent)) return false;
+    if (IpcPathExists(target))
     {
-        sa.nLength = sizeof(sa);
-        sa.lpSecurityDescriptor = sd;
-        sa.bInheritHandle = FALSE;
+        if (!IsTrustedIpcFile(target)) return false;
+        if (!DeleteFileW(path)) return false;
     }
 
-    // 先删再建：避免复用攻击者预置的同名文件（属主/DACL 会保留下来）。
-    DeleteFileW(path);
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1, &sd, nullptr))
+        return false;
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
     HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        sa.lpSecurityDescriptor ? &sa : nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (sd) LocalFree(sd);
+        &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    LocalFree(sd);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
     DWORD size = (DWORD)strlen(text);
     bool ok = WriteFile(h, text, size, &written, nullptr) && written == size;
     CloseHandle(h);
-    return ok;
+    if (!ok) return false;
+    if (!IsTrustedIpcFile(target))
+    {
+        DeleteFileW(path);
+        return false;
+    }
+    return true;
 }
 
-static bool WriteTextFile(const wchar_t* path, const char* text)
+static void WriteResult(const char* nonce, const char* status)
 {
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    DWORD size = (DWORD)strlen(text);
-    bool ok = WriteFile(h, text, size, &written, nullptr) && written == size;
-    CloseHandle(h);
-    return ok;
-}
-
-static void WriteResult(unsigned long long token, const char* status)
-{
-    if (!token) return;
+    if (!nonce || !IsLowerHexNonce32(nonce) || !status) return;
     char text[64] = {};
-    sprintf_s(text, "%llu|%s", token, status);
-    WriteTextFileSddl(kResultPath.c_str(), text, g_sessionSid, L"FR");
-    PulseUnlock();
+    sprintf_s(text, "%s|%s", nonce, status);
+    if (WriteTextFileSddl(kResultPath.c_str(), text)) PulseUnlock();
 }
 
 static int HintCode()
@@ -440,12 +686,14 @@ static bool WriteNowFile()
 {
     // 只有物理控制台上的点击才向后台申请；不在远程锁屏触发本机蓝牙登录。
     if (CurrentSessionId() != WTSGetActiveConsoleSessionId()) return false;
-    char line[32] = {};
-    sprintf_s(line, "%llu", NowDotNetTicks());
-    WriteTextFileSddl(kHintPath.c_str(), "waiting", g_sessionSid, L"FRSD");
-    if (!WriteTextFileSddl(kNowPath.c_str(), line, g_sessionSid, L"FRSD"))
+    char nonce[33] = {};
+    if (!NewNonce32(nonce)) return false;
+    char line[96] = {};
+    sprintf_s(line, "%llu|%s", NowDotNetTicks(), nonce);
+    if (!WriteTextFileSddl(kHintPath.c_str(), "waiting")) return false;
+    if (!WriteTextFileSddl(kNowPath.c_str(), line))
     {
-        WriteTextFileSddl(kHintPath.c_str(), "fail", g_sessionSid, L"FRSD");
+        WriteTextFileSddl(kHintPath.c_str(), "fail");
         return false;
     }
     PulseUnlock();
@@ -456,8 +704,8 @@ static void WriteCancelFile()
 {
     char line[32] = {};
     sprintf_s(line, "%llu", NowDotNetTicks());
-    WriteTextFileSddl(kCancelPath.c_str(), line, g_sessionSid, L"FRSD");
-    DeleteFileW(kWarnPath.c_str());
+    if (WriteTextFileSddl(kCancelPath.c_str(), line))
+        DeleteTrustedIpcFile(kWarnPath);
 }
 
 static bool DpapiUnprotectFile(const wchar_t* path, wchar_t* domain, wchar_t* user, wchar_t* pass, wchar_t* sid, DWORD cch)
@@ -465,60 +713,107 @@ static bool DpapiUnprotectFile(const wchar_t* path, wchar_t* domain, wchar_t* us
     domain[0] = user[0] = pass[0] = 0;
     if (sid) sid[0] = 0;
 
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz;
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 64 * 1024)
+    if (!IsTrustedIpcFile(path))
     {
-        CloseHandle(h);
+        ProvLog("credential file rejected: untrusted or unsafe");
         return false;
     }
-    DWORD n = (DWORD)sz.QuadPart;
-    BYTE* blob = (BYTE*)LocalAlloc(LMEM_FIXED, n);
-    DWORD read = 0;
-    BOOL ok = ReadFile(h, blob, n, &read, nullptr);
-    CloseHandle(h);
-    if (!ok || read != n)
+
+    BYTE entropyBytes[32] = {};
+    if (!ReadCredentialEntropy(kCredEntropyPath, entropyBytes))
     {
+        ProvLog("credential entropy missing or invalid");
+        return false;
+    }
+
+    bool ok = false;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    BYTE* blob = nullptr;
+    DWORD blobSize = 0;
+    wchar_t* wide = nullptr;
+    size_t wideBytes = 0;
+    do
+    {
+        h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) break;
+
+        FILE_ATTRIBUTE_TAG_INFO tag = {};
+        if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) ||
+            (tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+            break;
+
+        LARGE_INTEGER sz = {};
+        if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 64 * 1024) break;
+        blobSize = (DWORD)sz.QuadPart;
+        blob = (BYTE*)LocalAlloc(LMEM_FIXED, blobSize);
+        if (!blob) break;
+        DWORD read = 0;
+        if (!ReadFile(h, blob, blobSize, &read, nullptr) || read != blobSize) break;
+
+        DATA_BLOB in = { blobSize, blob }, out = {}, entropy = { 32, entropyBytes };
+        if (!CryptUnprotectData(&in, nullptr, &entropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+        {
+            ProvLog("CryptUnprotectData failed");
+            break;
+        }
+
+        int wlen = out.cbData > 0
+            ? MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)out.pbData, (int)out.cbData, nullptr, 0)
+            : 0;
+        if (wlen > 0)
+        {
+            wideBytes = ((size_t)wlen + 1) * sizeof(wchar_t);
+            wide = (wchar_t*)LocalAlloc(LMEM_FIXED, wideBytes);
+            if (wide)
+            {
+                MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)out.pbData, (int)out.cbData, wide, wlen);
+                wide[wlen] = 0;
+            }
+        }
+        if (out.pbData)
+        {
+            SecureZeroMemory(out.pbData, out.cbData);
+            LocalFree(out.pbData);
+            out.pbData = nullptr;
+        }
+        if (!wide) break;
+
+        wchar_t* p1 = wcschr(wide, L'\n');
+        if (!p1) break;
+        *p1 = 0;
+        wchar_t* p2 = wcschr(p1 + 1, L'\n');
+        if (!p2) break;
+        *p2 = 0;
+        wchar_t* p3 = wcschr(p2 + 1, L'\n');
+        if (p3) *p3 = 0;
+
+        StringCchCopyW(domain, cch, wide[0] ? wide : L".");
+        StringCchCopyW(user, cch, p1 + 1);
+        StringCchCopyW(pass, cch, p2 + 1);
+        if (sid && p3)
+            StringCchCopyW(sid, cch, p3 + 1);
+        ok = user[0] != 0 && pass[0] != 0;
+    } while (false);
+
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (blob)
+    {
+        SecureZeroMemory(blob, blobSize);
         LocalFree(blob);
-        return false;
     }
-
-    DATA_BLOB in = {}, out = {};
-    in.pbData = blob;
-    in.cbData = read;
-    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+    if (wide)
     {
-        LocalFree(blob);
-        ProvLog("CryptUnprotectData failed");
-        return false;
+        SecureZeroMemory(wide, wideBytes);
+        LocalFree(wide);
     }
-    LocalFree(blob);
-
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)out.pbData, (int)out.cbData, nullptr, 0);
-    wchar_t* wide = (wchar_t*)LocalAlloc(LMEM_FIXED, (wlen + 1) * sizeof(wchar_t));
-    MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)out.pbData, (int)out.cbData, wide, wlen);
-    wide[wlen] = 0;
-    LocalFree(out.pbData);
-
-    wchar_t* p1 = wcschr(wide, L'\n');
-    if (!p1) { LocalFree(wide); return false; }
-    *p1 = 0;
-    wchar_t* p2 = wcschr(p1 + 1, L'\n');
-    if (!p2) { LocalFree(wide); return false; }
-    *p2 = 0;
-    wchar_t* p3 = wcschr(p2 + 1, L'\n');
-    if (p3) *p3 = 0;
-
-    StringCchCopyW(domain, cch, wide[0] ? wide : L".");
-    StringCchCopyW(user, cch, p1 + 1);
-    StringCchCopyW(pass, cch, p2 + 1);
-    if (sid && p3)
-        StringCchCopyW(sid, cch, p3 + 1);
-
-    SecureZeroMemory(wide, (wlen + 1) * sizeof(wchar_t));
-    LocalFree(wide);
-    return user[0] != 0 && pass[0] != 0;
+    SecureZeroMemory(entropyBytes, sizeof(entropyBytes));
+    if (!ok)
+    {
+        domain[0] = user[0] = pass[0] = 0;
+        if (sid) sid[0] = 0;
+    }
+    return ok;
 }
 
 static void UnicodeStringInit(UNICODE_STRING* us, wchar_t* s)
@@ -597,9 +892,10 @@ static HRESULT RetrieveNegotiateAuthPackage(ULONG* pul)
 class UnlockCredential : public ICredentialProviderCredential2
 {
 public:
-    UnlockCredential() : _ref(1), _cpus(CPUS_INVALID), _events(nullptr), _requestToken(0), _manualSubmit(false)
+    UnlockCredential() : _ref(1), _cpus(CPUS_INVALID), _events(nullptr), _manualSubmit(false)
     {
         _sid[0] = 0;
+        _requestNonce[0] = 0;
         InterlockedIncrement(&g_dllRef);
     }
     ~UnlockCredential()
@@ -617,7 +913,6 @@ public:
     void SetSid(const wchar_t* sid)
     {
         StringCchCopyW(_sid, ARRAYSIZE(_sid), sid ? sid : L"");
-        StringCchCopyW(g_sessionSid, ARRAYSIZE(g_sessionSid), sid ? sid : L"");
     }
 
     void RefreshWarnUi()
@@ -795,8 +1090,8 @@ public:
         ZeroMemory(pcpcs, sizeof(*pcpcs));
 
         // 自动解锁走 unlock.req；锁屏上按 Enter 由后台写的短时在场标记放行。
-        unsigned long long token = 0;
-        bool requested = IsUnlockRequested(&token);
+        char token[33] = {};
+        bool requested = IsUnlockRequested(token);
         _manualSubmit = !requested;
         if (!requested)
         {
@@ -811,16 +1106,29 @@ public:
                 ProvLog("presence submit rejected: not console session");
                 return S_OK;
             }
-            token = NowDotNetTicks();
+            if (!NewNonce32(token))
+            {
+                ProvLog("GetSerialization: nonce generation failed");
+                return S_OK;
+            }
             ProvLog("GetSerialization: manual submit with fresh presence");
         }
-        _requestToken = token;
+        memcpy(_requestNonce, token, 33);
+
+        // 已有结果文件必须可信，防止预置/篡改的结果误导后续验证。
+        if (IpcPathExists(kResultPath) && !IsTrustedIpcFile(kResultPath))
+        {
+            ProvLog("GetSerialization: rejected untrusted result file");
+            SHStrDupW(L"解锁结果文件来源不可信，已拒绝。", ppszOptionalStatusText);
+            *pcpsiOptionalStatusIcon = CPSI_ERROR;
+            return S_OK;
+        }
 
         wchar_t domain[256] = {}, user[256] = {}, pass[256] = {}, fileSid[256] = {};
         if (!DpapiUnprotectFile(kCredPath, domain, user, pass, fileSid, ARRAYSIZE(fileSid)))
         {
             WriteResult(token, "fail");
-            DeleteFileW(kReqPath.c_str());
+            if (requested) DeleteTrustedIpcFile(kReqPath);
             ProvLog("GetSerialization: no saved credential");
             SHStrDupW(L"Windows password is not saved.", ppszOptionalStatusText);
             *pcpsiOptionalStatusIcon = CPSI_ERROR;
@@ -829,16 +1137,12 @@ public:
         if (!_sid[0] && fileSid[0])
             StringCchCopyW(_sid, ARRAYSIZE(_sid), fileSid);
 
-        // 只接受 SYSTEM、Administrators 或本次登录账户写入的请求，防止同机其他用户伪造。
-        const wchar_t* expectedSid = fileSid[0] ? fileSid : (_sid[0] ? _sid : nullptr);
-        if (!IsTrustedIpcOwner(requested ? kReqPath : kPresencePath, expectedSid))
+        // 请求/在场文件必须是 SYSTEM/Administrators 属主且无可被普通用户写入的 DACL。
+        if (!IsTrustedIpcFile(requested ? kReqPath : kPresencePath))
         {
-            ProvLog("GetSerialization: rejected untrusted IPC owner");
+            ProvLog("GetSerialization: rejected untrusted IPC file");
             if (requested) WriteResult(token, "fail");
-            DeleteFileW(kReqPath.c_str());
-            // 自愈：删掉伪造的在场标记，避免它一直挡住 Enter 解锁。
-            DeleteFileW(kPresencePath.c_str());
-            _requestToken = 0;
+            _requestNonce[0] = 0;
             SHStrDupW(L"解锁请求来源不可信，已拒绝。", ppszOptionalStatusText);
             *pcpsiOptionalStatusIcon = CPSI_ERROR;
             return S_OK;
@@ -851,7 +1155,7 @@ public:
         if (FAILED(hr))
         {
             WriteResult(token, "fail");
-            DeleteFileW(kReqPath.c_str());
+            if (requested) DeleteTrustedIpcFile(kReqPath);
             ProvLog("GetSerialization: pack failed");
             return hr;
         }
@@ -862,7 +1166,7 @@ public:
         {
             CoTaskMemFree(rgb);
             WriteResult(token, "fail");
-            DeleteFileW(kReqPath.c_str());
+            if (requested) DeleteTrustedIpcFile(kReqPath);
             ProvLog("GetSerialization: auth package failed");
             return hr;
         }
@@ -872,7 +1176,7 @@ public:
         pcpcs->rgbSerialization = rgb;
         pcpcs->clsidCredentialProvider = CLSID_UnlockServerProvider;
         *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
-        DeleteFileW(kReqPath.c_str());
+        if (requested) DeleteTrustedIpcFile(kReqPath);
         WriteResult(token, "submitted");
         ProvLog("GetSerialization: submitted");
         return S_OK;
@@ -882,16 +1186,16 @@ public:
     {
         *ppsz = nullptr;
         *icon = CPSI_NONE;
-        WriteResult(_requestToken, status == 0 ? "ok" : "fail");
-        _requestToken = 0;
+        WriteResult(_requestNonce, status == 0 ? "ok" : "fail");
+        _requestNonce[0] = 0;
         if (status != 0)
         {
-            WriteTextFileSddl(kHintPath.c_str(), "fail", g_sessionSid, L"FRSD");
+            WriteTextFileSddl(kHintPath.c_str(), "fail");
         // 连续人工提交失败会触发账户锁定策略：30 秒内忽略在场标记并撤掉它。
             if (_manualSubmit)
             {
                 g_presenceBlockedUntil = GetTickCount64() + 30000;
-                DeleteFileW(kPresencePath.c_str());
+                DeleteTrustedIpcFile(kPresencePath);
             }
 
             const wchar_t* message = L"Windows 拒绝登录：密码错误，或该账户只允许 Windows Hello 登录。";
@@ -924,7 +1228,7 @@ private:
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus;
     ICredentialProviderCredentialEvents* _events;
     wchar_t _sid[256];
-    unsigned long long _requestToken;
+    char _requestNonce[33];
     bool _manualSubmit;
 };
 
@@ -1076,7 +1380,6 @@ public:
             if (SUCCEEDED(user->GetSid(&sid)) && sid)
             {
                 StringCchCopyW(_userSid, ARRAYSIZE(_userSid), sid);
-                StringCchCopyW(g_sessionSid, ARRAYSIZE(g_sessionSid), sid);
                 CoTaskMemFree(sid);
                 ProvLog("SetUserArray got SID");
             }
@@ -1119,9 +1422,8 @@ private:
 
             int remain = 0;
             bool warn = GetWarnRemain(&remain);
-            // 未校验属主的 req 不触发合成鼠标/键盘注入，避免被伪造文件用来干扰锁屏。
-            bool unlockReq = IsUnlockRequested()
-                && IsTrustedIpcOwner(kReqPath, self->_userSid[0] ? self->_userSid : nullptr);
+            // 未校验安全描述符的 req 不触发合成鼠标/键盘注入，避免被伪造文件用来干扰锁屏。
+            bool unlockReq = IsUnlockRequested() && IsTrustedIpcFile(kReqPath);
 
             if (warn && !self->_warnActive)
             {
@@ -1159,7 +1461,7 @@ private:
                 if (!waitingSince) waitingSince = GetTickCount64();
                 if (GetTickCount64() - waitingSince >= 25000)
                 {
-                    WriteTextFileSddl(kHintPath.c_str(), "timeout", g_sessionSid, L"FRSD");
+                    WriteTextFileSddl(kHintPath.c_str(), "timeout");
                     hintCode = 4;
                 }
             }

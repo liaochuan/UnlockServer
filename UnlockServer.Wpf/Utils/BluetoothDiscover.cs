@@ -232,7 +232,7 @@ namespace UnlockServer
 
             EnsureTargetPlaceholder();
             if (!same)
-                LogHelper.WriteLine($"设置目标设备: {string.Join(", ", _targets.Keys)}");
+                LogHelper.WriteLine($"设置目标设备: {string.Join(", ", _targets.Keys.Select(LogRedactor.MaskAddress))}");
         }
 
         private bool IsTarget(string address)
@@ -439,7 +439,7 @@ namespace UnlockServer
                 }
                 catch (Exception ex)
                 {
-                    LogHelper.WriteLine($"加载已配对设备失败: {ex.Message}");
+                    LogHelper.WriteLine($"加载已配对设备失败: {LogRedactor.ForException(ex)}");
                 }
             });
         }
@@ -464,7 +464,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"加载经典已配对设备失败: {ex.Message}");
+                LogHelper.WriteLine($"加载经典已配对设备失败: {LogRedactor.ForException(ex)}");
             }
         }
 
@@ -483,7 +483,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"加载 BLE 已配对设备失败: {ex.Message}");
+                LogHelper.WriteLine($"加载 BLE 已配对设备失败: {LogRedactor.ForException(ex)}");
             }
         }
 
@@ -508,7 +508,7 @@ namespace UnlockServer
                     return existing;
                 });
 
-            LogHelper.WriteLine($"已配对设备: {name}[{address}]");
+            LogHelper.WriteLine($"已配对设备: [{LogRedactor.MaskAddress(address)}] 类型={type} 名称长度={(name ?? "").Length}");
         }
 
         #endregion
@@ -533,7 +533,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"启动 BLE 广播扫描失败: {ex.Message}");
+                LogHelper.WriteLine($"启动 BLE 广播扫描失败: {LogRedactor.ForException(ex)}");
             }
         }
 
@@ -604,7 +604,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"扫描保活广播不可用: {ex.Message}");
+                LogHelper.WriteLine($"扫描保活广播不可用: {LogRedactor.ForException(ex)}");
                 _advPublisher = null;
             }
         }
@@ -654,13 +654,13 @@ namespace UnlockServer
                             continue;
                         }
                         dev.ConnectionStatusChanged += OnHeldConnectionStatusChanged;
-                        LogHelper.WriteLine($"已保持 BLE 引用: {dev.Name}[{address}] {dev.ConnectionStatus}");
+                        LogHelper.WriteLine($"已保持 BLE 引用: [{LogRedactor.MaskAddress(address)}] {dev.ConnectionStatus} 名称长度={(dev.Name ?? "").Length}");
                         if (dev.ConnectionStatus == BluetoothConnectionStatus.Connected)
                             ApplyConnectedPresence(address, dev.Name, "BLE");
                     }
                     catch (Exception ex)
                     {
-                        LogHelper.WriteLine($"保持 BLE 引用失败 {address}: {ex.Message}");
+                        LogHelper.WriteLine($"保持 BLE 引用失败 {LogRedactor.MaskAddress(address)}: {LogRedactor.ForException(ex)}");
                     }
                 }
             });
@@ -774,7 +774,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"启动 {type} DeviceWatcher 失败: {ex.Message}");
+                LogHelper.WriteLine($"启动 {type} DeviceWatcher 失败: {LogRedactor.ForException(ex)}");
                 return null;
             }
         }
@@ -905,7 +905,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"重启蓝牙扫描失败: {ex.Message}");
+                LogHelper.WriteLine($"重启蓝牙扫描失败: {LogRedactor.ForException(ex)}");
             }
         }
 
@@ -945,7 +945,7 @@ namespace UnlockServer
                 }
                 catch (Exception ex)
                 {
-                    LogHelper.WriteLine($"Inquiry 失败: {ex.Message}");
+                    LogHelper.WriteLine($"Inquiry 失败: {LogRedactor.ForException(ex)}");
                 }
             });
         }
@@ -1074,7 +1074,7 @@ namespace UnlockServer
                 SetInRange(device, true);
                 OnRssiUpdated?.Invoke(address, device.Rssi, device.HasRealRssi);
                 if (isNew)
-                    LogHelper.WriteLine($"发现目标设备: {device.Name}[{address}] {reportRssi}dBm");
+                    LogHelper.WriteLine($"发现目标设备: [{LogRedactor.MaskAddress(address)}] {reportRssi}dBm 名称长度={(device.Name ?? "").Length}");
             }
             else
             {
@@ -1101,7 +1101,7 @@ namespace UnlockServer
             if (device.IsInRange == inRange) return;
             device.IsInRange = inRange;
             OnDeviceStatusChanged?.Invoke(device.Address, inRange);
-            LogHelper.WriteLine($"设备 {device.Address} 状态: {(inRange ? "在范围内" : "不在范围内")}");
+            LogHelper.WriteLine($"设备 {LogRedactor.MaskAddress(device.Address)} 状态: {(inRange ? "在范围内" : "不在范围内")}");
         }
 
         private bool IsFresh(MybluetoothDevice device)
@@ -1125,6 +1125,13 @@ namespace UnlockServer
         public static string NormalizeAddress(string s)
         {
             if (string.IsNullOrWhiteSpace(s)) return null;
+
+            // phone:<KeyId> 是逻辑地址，保持原样（包括小写 KeyId），不按 MAC 规范化。
+            string trimmed = s.Trim();
+            if (trimmed.StartsWith("phone:", StringComparison.OrdinalIgnoreCase))
+                return trimmed;
+
+            s = trimmed;
 
             var bracketStart = s.LastIndexOf('[');
             var bracketEnd = s.LastIndexOf(']');

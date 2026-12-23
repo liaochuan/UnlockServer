@@ -28,6 +28,7 @@ namespace UnlockServer
         public int presenceTimeout = 8;
         public bool requireAllDevices;
         public bool useLocalUnlock = true;
+        public bool allowRemoteFallback;
         public int actionWarnSeconds = 10;
         public bool lockOnlyWhenIdle = true;
         public int idleLockSeconds = 30;
@@ -102,7 +103,8 @@ namespace UnlockServer
                     foreach (var d in devices)
                     {
                         if (d == null || string.IsNullOrWhiteSpace(d.Address)) continue;
-                        d.Address = BluetoothDiscover.NormalizeAddress(d.Address) ?? d.Address;
+                        if (!BoundDevice.IsPhoneLogicalAddress(d.Address))
+                            d.Address = BluetoothDiscover.NormalizeAddress(d.Address) ?? d.Address;
                         _bound.Add(d);
                         if (previous.TryGetValue(d.Address, out var wasInRange))
                             _inRangeByAddress[d.Address] = wasInRange;
@@ -114,12 +116,22 @@ namespace UnlockServer
                 {
                     _bluetooth.BluetoothType = bletype;
                     _bluetooth.PinAddresses(_bound.Where(x => x.Enabled).Select(x => x.Address));
-                    _bluetooth.SetMaintainedAddresses(
-                        _bound.Where(x => x.Enabled && x.MaintainConnection && x.BluetoothType != 1)
-                            .Select(x => x.Address));
+                    _bluetooth.SetMaintainedAddresses(MaintainedAddresses());
                 }
                 LogHelper.WriteLine($"绑定设备 {_bound.Count} 台，扫描模式 {bletype}");
             }
+        }
+
+        /// <summary>
+        /// 仅真实可连接 MAC 才允许“保持连接”：phone:&lt;KeyId&gt; 逻辑地址与旧版 USP1
+        /// 固定虚拟地址（02:55:4C）只做在场标识，绝不发起 GATT/保持连接。
+        /// </summary>
+        private IEnumerable<string> MaintainedAddresses()
+        {
+            return _bound.Where(x => x.Enabled && x.MaintainConnection && x.BluetoothType != 1 &&
+                    !BoundDevice.IsNonConnectablePhoneAddress(x.Address))
+                .Select(x => x.Address)
+                .ToArray();
         }
 
         public void setunlockaddress(string address)
@@ -141,9 +153,7 @@ namespace UnlockServer
                 _bluetooth = UnlockServer.Services.BluetoothService.Shared;
                 _bluetooth.BluetoothType = bletype;
                 _bluetooth.PinAddresses(_bound.Where(x => x.Enabled).Select(x => x.Address));
-                _bluetooth.SetMaintainedAddresses(
-                    _bound.Where(x => x.Enabled && x.MaintainConnection && x.BluetoothType != 1)
-                        .Select(x => x.Address));
+                _bluetooth.SetMaintainedAddresses(MaintainedAddresses());
                 sessionSwitchClass.SessionLockAction = () =>
                 {
                     LocalUnlock.ClearUnlockHint();
@@ -191,7 +201,7 @@ namespace UnlockServer
                             {
                                 if (token.IsCancellationRequested) break;
                                 try { Tick(); }
-                                catch (Exception ex) { LogHelper.WriteLine($"监控循环错误: {ex.Message}"); }
+                                catch (Exception ex) { LogHelper.WriteLine($"监控循环错误: {LogRedactor.ForException(ex)}"); }
                             }
                             await Task.Delay(1000, token).ConfigureAwait(false);
                         }
@@ -204,7 +214,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"启动蓝牙监控失败: {ex.Message}");
+                LogHelper.WriteLine($"启动蓝牙监控失败: {LogRedactor.ForException(ex)}");
                 Stop();
                 throw;
             }
@@ -231,7 +241,7 @@ namespace UnlockServer
 
         public void ApplyRuntimeSettings(int threshold, int hysteresis, int timeout, int lockSec, int unlockSec,
             int warnSec, bool autoLock, bool autoUnlock, bool manualLock, bool manualUnlock, bool requireAll, bool localUnlock,
-            bool onlyIdle, int idleSec, bool relockWhenSeen)
+            bool onlyIdle, int idleSec, bool relockWhenSeen, bool remoteFallback = false)
         {
             lock (lockLock)
             {
@@ -249,6 +259,7 @@ namespace UnlockServer
                 lockWhenSeen = relockWhenSeen;
                 requireAllDevices = requireAll;
                 useLocalUnlock = localUnlock;
+                allowRemoteFallback = remoteFallback;
                 lockOnlyWhenIdle = onlyIdle;
                 idleLockSeconds = idleSec < 1 ? 1 : idleSec;
             }
@@ -272,7 +283,7 @@ namespace UnlockServer
 
         private void OnDeviceStatusChangedHandler(string address, bool isInRange)
         {
-            LogHelper.WriteLine($"设备 {address} 观测状态: {(isInRange ? "在范围内" : "不在范围内")}");
+            LogHelper.WriteLine($"设备 {LogRedactor.MaskAddress(address)} 观测状态: {(isInRange ? "在范围内" : "不在范围内")}");
         }
 
         private void Tick()
@@ -445,6 +456,8 @@ namespace UnlockServer
 
                     if (islocked && isautounlock && freshInRange)
                     {
+                        // 人工 Win+L 在启动后任意时刻都不再被自动解开；只有程序自己发出且
+                        // 5 秒内被 SessionLock 事件消费的软件锁标记才允许自动解锁。
                         if (manuallock && !sessionSwitchClass.isLockBySoft)
                         {
                             if (shouldLog) LogHelper.WriteLine("当前为人工锁定，已设置不干预");
@@ -575,13 +588,13 @@ namespace UnlockServer
             DismissPending();
             if (sessionSwitchClass != null)
             {
-                sessionSwitchClass.dounlocking = true;
-                sessionSwitchClass.isLockBySoft = false;
+                // 点击解锁属于软件解锁：清除待消费的软件锁标记并记录来源。
+                sessionSwitchClass.MarkSoftwareUnlockIssued();
             }
             if (!DoUnlock(targetSession))
             {
                 if (sessionSwitchClass != null)
-                    sessionSwitchClass.dounlocking = false;
+                    sessionSwitchClass.ClearSoftwareUnlockIssued();
                 LogHelper.WriteLine("点击解锁失败");
                 LocalUnlock.WriteUnlockHint("fail", targetSession);
             }
@@ -682,8 +695,8 @@ namespace UnlockServer
                 LogHelper.WriteLine("执行锁屏");
                 if (sessionSwitchClass != null)
                 {
-                    sessionSwitchClass.dolocking = true;
-                    sessionSwitchClass.isLockBySoft = true;
+                    // 必须在真正调用 LockPc 之前记录软件锁标记，供随后的 SessionLock 事件消费。
+                    sessionSwitchClass.MarkSoftwareLockIssued();
                 }
                 DoLock();
             }
@@ -692,10 +705,15 @@ namespace UnlockServer
                 LogHelper.WriteLine("执行解锁");
                 if (sessionSwitchClass != null)
                 {
-                    sessionSwitchClass.dounlocking = true;
-                    sessionSwitchClass.isLockBySoft = false;
+                    // 清除待消费的软件锁标记并标记本次为软件解锁。
+                    sessionSwitchClass.MarkSoftwareUnlockIssued();
                 }
-                if (!DoUnlock()) isunlockfail = true;
+                if (!DoUnlock())
+                {
+                    if (sessionSwitchClass != null)
+                        sessionSwitchClass.ClearSoftwareUnlockIssued();
+                    isunlockfail = true;
+                }
             }
         }
 
@@ -749,24 +767,38 @@ namespace UnlockServer
             lastUnLockTime = DateTime.Now;
             _deviceEnteredTime = null;
 
-            if (useLocalUnlock && LocalUnlock.CanUnlock())
+            // 旧远程服务不支持会话寻址，显式本机点击不能回退并解开错误会话。
+            if (targetSession.HasValue)
             {
+                if (!useLocalUnlock || !LocalUnlock.CanUnlock())
+                {
+                    LogHelper.WriteLine("无法解锁：本机解锁未启用或未安装");
+                    return false;
+                }
                 var local = LocalUnlock.RequestUnlock(targetSession);
                 LogHelper.WriteLine($"本机解锁结果: {local}");
-                if (local) return true;
+                return local;
             }
 
-            // 旧远程服务不支持会话寻址，显式本机点击不能回退并解开错误会话。
-            if (targetSession.HasValue) return false;
-
-            if (WanClient.isConfigVal())
+            if (useLocalUnlock && LocalUnlock.CanUnlock())
             {
-                var remote = WanClient.UnlockPc();
+                var local = LocalUnlock.RequestUnlock(null);
+                LogHelper.WriteLine($"本机解锁结果: {local}");
+                if (local) return true;
+                if (!allowRemoteFallback || !WanClient.isConfigVal()) return false;
+            }
+            else if (!WanClient.isConfigVal())
+            {
+                LogHelper.WriteLine("无法解锁：请先启用本机解锁，或配置远程解锁服务");
+                return false;
+            }
+
+            if (WanClient.TryUnlockRemote(out var remote, out var error))
+            {
                 LogHelper.WriteLine($"远程解锁结果: {remote}");
                 return remote;
             }
-
-            LogHelper.WriteLine("无法解锁：请先启用本机解锁，或配置远程解锁服务");
+            LogHelper.WriteLine($"远程解锁失败: {error}");
             return false;
         }
 
@@ -788,8 +820,8 @@ namespace UnlockServer
             if (sessionSwitchClass == null)
                 sessionSwitchClass = new SessionSwitchClass();
 
-            sessionSwitchClass.dolocking = true;
-            sessionSwitchClass.isLockBySoft = true;
+            // 真实锁屏调用前先记录软件锁标记，只允许紧随其后的锁屏事件按软件锁处理。
+            sessionSwitchClass.MarkSoftwareLockIssued();
             _unlockTestRunning = true;
 
             var wait = delaySeconds > 0 ? delaySeconds : 5;
@@ -801,16 +833,20 @@ namespace UnlockServer
                     _bluetooth?.NotifySessionLocked();
                     DoLock();
                     Thread.Sleep(wait * 1000);
-                    sessionSwitchClass.dounlocking = true;
+                    sessionSwitchClass.MarkSoftwareUnlockIssued();
                     var prevLocal = useLocalUnlock;
                     useLocalUnlock = LocalUnlock.CanUnlock() || prevLocal;
                     try { ok = DoUnlock(); }
-                    finally { useLocalUnlock = prevLocal; }
+                    finally
+                    {
+                        useLocalUnlock = prevLocal;
+                        if (!ok) sessionSwitchClass.ClearSoftwareUnlockIssued();
+                    }
                     LogHelper.WriteLine($"解锁测试结果: {ok}");
                 }
                 catch (Exception ex)
                 {
-                    LogHelper.WriteLine($"解锁测试失败: {ex.Message}");
+                    LogHelper.WriteLine($"解锁测试失败: {LogRedactor.ForException(ex)}");
                 }
                 finally
                 {
