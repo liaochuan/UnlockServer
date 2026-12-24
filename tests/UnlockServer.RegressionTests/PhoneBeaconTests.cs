@@ -130,6 +130,50 @@ static class PhoneBeaconTests
             Assert(!verifier.TryMatch(payload1000, now, out matched, out _), "Replace(null) must clear keys");
         });
 
+        Test("USP2 slot window helpers reject stale slots and handle uint32 wraparound", () =>
+        {
+            var key = HexBytes(KeyHex);
+            var payload1000 = HexBytes(Payload1000);
+            const long nowSlot1000 = 1000L * SlotMs + 1000L;
+
+            Assert(UnlockPhoneBeacon.SlotDelta(payload1000, nowSlot1000) == 0, "current slot delta must be 0");
+            Assert(UnlockPhoneBeacon.SlotDelta(payload1000, 1001L * SlotMs + 1000L) == -1,
+                "one-slot-old payload delta must be -1");
+            Assert(UnlockPhoneBeacon.SlotDelta(payload1000, 998L * SlotMs + 1000L) == 2,
+                "two-slot-old payload delta must be 2");
+            Assert(UnlockPhoneBeacon.IsSlotWithinWindow(payload1000, nowSlot1000),
+                "current slot must be within window");
+            Assert(UnlockPhoneBeacon.IsSlotWithinWindow(payload1000, 1001L * SlotMs + 1000L),
+                "previous slot must be within window");
+            Assert(UnlockPhoneBeacon.IsSlotWithinWindow(payload1000, 999L * SlotMs + 1000L),
+                "next slot must be within window");
+            Assert(!UnlockPhoneBeacon.IsSlotWithinWindow(payload1000, 1002L * SlotMs),
+                "slot +2 must be outside window");
+            Assert(!UnlockPhoneBeacon.IsSlotWithinWindow(payload1000, 998L * SlotMs + 4999L),
+                "slot -2 must be outside window");
+            Assert(!UnlockPhoneBeacon.IsSlotWithinWindow(HexBytes("5553503102554CABCDEF"), nowSlot1000),
+                "non-USP2 payload must not be within window");
+            Assert(!UnlockPhoneBeacon.IsSlotWithinWindow(new byte[22], nowSlot1000),
+                "all-zero payload must not be within window");
+            Assert(UnlockPhoneBeacon.SlotDelta(null, nowSlot1000) == null &&
+                UnlockPhoneBeacon.SlotDelta(new byte[22], nowSlot1000) == null,
+                "malformed payloads must have no slot delta");
+
+            var payloadMaxSlot = UnlockPhoneBeacon.ExpectedPayload(key, 0xFFFFFFFF);
+            const long nowSlotZero = 1000L;
+            Assert(UnlockPhoneBeacon.SlotDelta(payloadMaxSlot, nowSlotZero) == -1,
+                "slot delta must wrap across 0xFFFFFFFF -> 0");
+            Assert(UnlockPhoneBeacon.IsSlotWithinWindow(payloadMaxSlot, nowSlotZero),
+                "previous slot across uint32 wrap must be accepted");
+
+            var payloadZeroSlot = UnlockPhoneBeacon.ExpectedPayload(key, 0);
+            const long nowMaxSlot = 0xFFFFFFFFL * SlotMs + 1000L;
+            Assert(UnlockPhoneBeacon.SlotDelta(payloadZeroSlot, nowMaxSlot) == 1,
+                "next slot across uint32 wrap must be +1");
+            Assert(UnlockPhoneBeacon.IsSlotWithinWindow(payloadZeroSlot, nowMaxSlot),
+                "next slot across uint32 wrap must be accepted");
+        });
+
         Test("USP2 resolver never falls back to legacy or raw address on unknown/invalid key", () =>
         {
             var verifier = new PhoneBeaconVerifier(new[] { Phone() });
@@ -251,6 +295,83 @@ static class PhoneBeaconTests
             Assert(!PhoneCandidatePolicy.ShouldRemoveUnpairedCandidate(other,
                     currentAddress: "AA:BB:CC:DD:EE:03", currentName: "我的手机"),
                 "paired/ordinary devices must not be removed as unpaired duplicates");
+        });
+
+        Test("Phone beacon diagnostics throttles and describes rejected USP2 without secrets", () =>
+        {
+            const long now = 1002L * SlotMs + 1000L;
+            var payload1000 = HexBytes(Payload1000);
+            var stale = PhoneBeaconDiagnostics.DescribeRejectedUsp2(payload1000, now, -62);
+            Assert(stale == "slot偏移=-2，RSSI=-62dBm",
+                "stale USP2 description must contain slot delta and RSSI: " + stale);
+            var current = PhoneBeaconDiagnostics.DescribeRejectedUsp2(payload1000, 1000L * SlotMs + 1000L, -55);
+            Assert(current == "slot偏移=0，RSSI=-55dBm",
+                "current-slot description mismatch: " + current);
+            Assert(PhoneBeaconDiagnostics.DescribeRejectedUsp2(HexBytes("5553503102554CABCDEF"), now, -60) == null &&
+                PhoneBeaconDiagnostics.DescribeRejectedUsp2(new byte[22], now, -60) == null &&
+                PhoneBeaconDiagnostics.DescribeRejectedUsp2(null, now, -60) == null,
+                "malformed payloads must not produce diagnostics");
+
+            Assert(PhoneBeaconDiagnostics.ShouldLogRejected(null, 1000), "first rejection must be logged");
+            Assert(!PhoneBeaconDiagnostics.ShouldLogRejected(1000, 10999), "rejection within 10s must be throttled");
+            Assert(PhoneBeaconDiagnostics.ShouldLogRejected(1000, 11000), "rejection after 10s must be logged");
+            Assert(PhoneBeaconDiagnostics.ShouldLogRejected(2000, 1000), "clock rollback must not suppress logging");
+        });
+
+        Test("cached USP2 payload is injected only while fresh and inside the slot window", () =>
+        {
+            var payload1000 = HexBytes(Payload1000);
+            const long payloadAt = 1000L * SlotMs + 1000L;
+            Assert(PhoneBeaconAdvertisementResolver.CanInjectCachedPayload(
+                    payload1000, payloadAt, payloadAt, 10000),
+                "fresh cached payload in current slot must be injectable");
+            Assert(PhoneBeaconAdvertisementResolver.CanInjectCachedPayload(
+                    payload1000, payloadAt, 1001L * SlotMs + 1000L, 10000),
+                "fresh cached payload one slot ahead must be injectable");
+            Assert(!PhoneBeaconAdvertisementResolver.CanInjectCachedPayload(
+                    payload1000, payloadAt, 1002L * SlotMs, 10000),
+                "cached payload outside [-1,+1] slot window must not be injected");
+            Assert(!PhoneBeaconAdvertisementResolver.CanInjectCachedPayload(
+                    payload1000, payloadAt, payloadAt - 1, 10000),
+                "future cache timestamp must not be injected");
+            Assert(!PhoneBeaconAdvertisementResolver.CanInjectCachedPayload(
+                    null, payloadAt, payloadAt, 10000),
+                "null cached payload must not be injected");
+
+            var payload1001 = HexBytes(Payload1001);
+            const long payload1001At = 1001L * SlotMs;
+            Assert(!PhoneBeaconAdvertisementResolver.CanInjectCachedPayload(
+                    payload1001, payload1001At, 1001L * SlotMs + 1000L + 10001, 10000),
+                "cached payload older than cache window must not be injected");
+        });
+
+        Test("USPN-only scan response is ignored instead of becoming a raw BLE device", () =>
+        {
+            var verifier = new PhoneBeaconVerifier(new[] { Phone() });
+            const long now = 1000L * SlotMs + 1000L;
+            var resolution = PhoneBeaconAdvertisementResolver.Resolve(
+                new[] { new PhoneBeaconManufacturerData(0xFFFF, UnlockPhoneBeacon.CreateDeviceNamePayload("我的手机")) },
+                now, verifier, false);
+            Assert(resolution.Kind == PhoneBeaconResolutionKind.Ignored && resolution.Address == null &&
+                !resolution.IsUnlockPhone && resolution.Name == null,
+                "USPN-only scan response must be ignored, not listed as a normal BLE device");
+            var empty = PhoneBeaconAdvertisementResolver.Resolve(null, now, verifier, false);
+            Assert(empty.Kind == PhoneBeaconResolutionKind.NotPhone && empty.Address == null,
+                "null manufacturer data must remain NotPhone");
+
+            var invalidUtf8 = new byte[] { 0x55, 0x53, 0x50, 0x4E, 0xFF, 0xFE };
+            var oversized = new byte[4 + UnlockPhoneBeacon.DeviceNameMaxBytes + 1];
+            new byte[] { 0x55, 0x53, 0x50, 0x4E }.CopyTo(oversized, 0);
+            for (int i = 4; i < oversized.Length; i++) oversized[i] = (byte)'A';
+            foreach (var malformedName in new[] { invalidUtf8, oversized })
+            {
+                var malformed = PhoneBeaconAdvertisementResolver.Resolve(
+                    new[] { new PhoneBeaconManufacturerData(0xFFFF, malformedName) },
+                    now, verifier, false);
+                Assert(malformed.Kind == PhoneBeaconResolutionKind.Ignored && malformed.Address == null &&
+                    !malformed.IsUnlockPhone && malformed.Name == null,
+                    "malformed USPN-only scan response must be ignored, not listed as a normal BLE device");
+            }
         });
     }
 }

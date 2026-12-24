@@ -152,11 +152,24 @@ namespace UnlockServer.Services
     /// <summary>
     /// 广播 Manufacturer Data 解析决策（纯逻辑）：仅 CompanyId 0xFFFF 且以 USP2 开头的 22 字节载荷进入验证；
     /// 未绑定/验证失败的 USP2 返回 UnpairedV2 仅用于列表配对，绝不作为在场/解锁证据也不降级到 USP1；
-    /// 畸形 USP2 整体忽略。USPN 载荷仅用于显示/保存设备名。
+    /// 畸形 USP2 整体忽略。USPN 载荷仅用于显示/保存设备名；只含 USPN 的扫描响应忽略，不当作普通 BLE 设备。
     /// USP1 仅在显式开启 AllowLegacyPhoneBeacon 时保留旧行为，否则忽略。
     /// </summary>
     public static class PhoneBeaconAdvertisementResolver
     {
+        /// <summary>
+        /// 扫描响应事件合并缓存 USP2 载荷前的过滤：缓存必须在时间窗内、时间戳不超前，
+        /// 且载荷内 slot 仍处于可接受的 [-1, +1] 窗口，避免过期载荷被误报为 UnpairedV2 候选。
+        /// </summary>
+        public static bool CanInjectCachedPayload(byte[] cachedPayload, long payloadAtMs, long nowUnixMs,
+            long cacheWindowMs)
+        {
+            if (cachedPayload == null || cacheWindowMs < 0) return false;
+            if (nowUnixMs < payloadAtMs) return false;
+            if (nowUnixMs - payloadAtMs > cacheWindowMs) return false;
+            return UnlockPhoneBeacon.IsSlotWithinWindow(cachedPayload, nowUnixMs);
+        }
+
         public static PhoneBeaconResolution Resolve(
             IEnumerable<PhoneBeaconManufacturerData> items,
             long nowUnixMs,
@@ -167,6 +180,7 @@ namespace UnlockServer.Services
             if (items == null) return notPhone;
 
             bool sawUsp2 = false;
+            bool sawName = false;
             bool sawLegacy = false;
             bool legacyMatched = false;
             string legacyAddress = null;
@@ -182,10 +196,12 @@ namespace UnlockServer.Services
                 if (item == null || item.CompanyId != UnlockPhoneBeacon.CompanyId || item.Data == null)
                     continue;
                 var data = item.Data;
-                if (advertisedName == null &&
-                    UnlockPhoneBeacon.TryParseDeviceName(data, out var parsedName))
+                if (LooksLikeUspnMagic(data))
                 {
-                    advertisedName = parsedName;
+                    sawName = true;
+                    if (advertisedName == null &&
+                        UnlockPhoneBeacon.TryParseDeviceName(data, out var parsedName))
+                        advertisedName = parsedName;
                     continue;
                 }
 
@@ -267,7 +283,7 @@ namespace UnlockServer.Services
                 };
             }
 
-            if (sawLegacy)
+            if (sawLegacy || sawName)
                 return new PhoneBeaconResolution { Kind = PhoneBeaconResolutionKind.Ignored };
 
             return notPhone;
@@ -277,6 +293,12 @@ namespace UnlockServer.Services
         {
             return data != null && data.Length >= 4 &&
                    data[0] == 0x55 && data[1] == 0x53 && data[2] == 0x50 && data[3] == 0x32;
+        }
+
+        private static bool LooksLikeUspnMagic(byte[] data)
+        {
+            return data != null && data.Length >= 4 &&
+                   data[0] == 0x55 && data[1] == 0x53 && data[2] == 0x50 && data[3] == 0x4E;
         }
     }
 }

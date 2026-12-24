@@ -164,6 +164,24 @@ namespace UnlockServer.Services
             return true;
         }
 
+        /// <summary>
+        /// 解析载荷内 slot 与当前时间的 slot 差值（parsedSlot - nowSlot，uint32 回绕安全）；
+        /// 不校验 HMAC，仅用于缓存窗口过滤与诊断日志。畸形/非 USP2 载荷返回 null。
+        /// </summary>
+        public static int? SlotDelta(byte[] payload, long nowUnixMs)
+        {
+            if (!TryParse(payload, out uint parsedSlot, out _, out _)) return null;
+            uint nowSlot = unchecked((uint)SlotAt(nowUnixMs));
+            return unchecked((int)(parsedSlot - nowSlot));
+        }
+
+        /// <summary>载荷内 slot 是否处于当前可接受的时间片窗口 [-1, +1]（不校验 HMAC）。</summary>
+        public static bool IsSlotWithinWindow(byte[] payload, long nowUnixMs)
+        {
+            int? delta = SlotDelta(payload, nowUnixMs);
+            return delta.HasValue && delta.Value >= -1 && delta.Value <= 1;
+        }
+
         public static bool TryVerify(byte[] key, byte[] payload, long nowUnixMs, out uint matchedSlot)
         {
             matchedSlot = 0;

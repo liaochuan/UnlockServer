@@ -85,6 +85,7 @@ namespace UnlockServer.Services
             public long PayloadAtMs;
             public string Name;
             public long NameAtMs;
+            public long? RejectedLogAtMs;
         }
         private readonly Dictionary<ulong, PhoneAdvertisementHistory> _phoneAdvertisementHistory =
             new Dictionary<ulong, PhoneAdvertisementHistory>();
@@ -703,6 +704,8 @@ namespace UnlockServer.Services
                     // 未配对 USP2 只作为扫描列表候选（原始随机地址），不参与绑定设备的在场/自动解锁匹配；
                     // 同一手机可能因广播地址变化出现新地址，按名称只保留最新候选，旧地址由短超时清理。
                     name = resolution.Name;
+                    LogRejectedUsp2IfDue(args.BluetoothAddress, rawAddress, args.RawSignalStrengthInDBm,
+                        nowUnixMs, resolution.Payload);
                     RemoveDuplicateUnpairedCandidates(rawAddress, name);
                 }
                 else if (resolution.Kind == PhoneBeaconResolutionKind.MatchedLegacy)
@@ -718,6 +721,20 @@ namespace UnlockServer.Services
                 if (phoneNameNotifyAddress != null)
                     PhoneNameChanged?.Invoke(phoneNameNotifyAddress, phoneNameNotify);
             }
+        }
+
+        /// <summary>
+        /// 对未验证的 USP2（含已配对手机上过期的时间片）按原始地址限频记录 slot 偏移与 RSSI，
+        /// 便于区分手机停播、时间片过期、未配对与 RSSI 过低；不输出密钥、KeyId 或名称。
+        /// </summary>
+        private void LogRejectedUsp2IfDue(ulong rawId, string rawAddress, short rssi, long nowUnixMs, byte[] payload)
+        {
+            if (payload == null || !_phoneAdvertisementHistory.TryGetValue(rawId, out var history)) return;
+            if (!PhoneBeaconDiagnostics.ShouldLogRejected(history.RejectedLogAtMs, nowUnixMs)) return;
+            var detail = PhoneBeaconDiagnostics.DescribeRejectedUsp2(payload, nowUnixMs, rssi);
+            if (detail == null) return;
+            history.RejectedLogAtMs = nowUnixMs;
+            LogHelper.WriteLine($"未验证 USP2 广播: [{LogRedactor.MaskAddress(rawAddress)}] {detail}");
         }
 
         /// <summary>同名未配对候选只保留当前最新原始地址，避免 BLE 地址轮换导致列表累积重复设备。</summary>
@@ -803,8 +820,9 @@ namespace UnlockServer.Services
             // Android/USP2 主广播与 USPN scan response 在部分 WinRT 驱动上分两次事件上报，同原始地址短时缓存合并。
             if (history != null)
             {
-                if (!hasUsp2Syntax && history.Payload != null &&
-                    nowUnixMs >= history.PayloadAtMs && nowUnixMs - history.PayloadAtMs <= PhonePayloadCacheMs)
+                if (!hasUsp2Syntax &&
+                    PhoneBeaconAdvertisementResolver.CanInjectCachedPayload(
+                        history.Payload, history.PayloadAtMs, nowUnixMs, PhonePayloadCacheMs))
                 {
                     items.Add(new PhoneBeaconManufacturerData(UnlockPhoneBeacon.CompanyId, (byte[])history.Payload.Clone()));
                 }

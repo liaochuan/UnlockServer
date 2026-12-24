@@ -38,6 +38,7 @@
     <Compile Include="../../UnlockServer.Wpf/Services/UnlockPhoneBeacon.cs" Link="UnlockPhoneBeacon.cs" />
     <Compile Include="../../UnlockServer.Wpf/Services/PhoneKeyStore.cs" Link="PhoneKeyStore.cs" />
     <Compile Include="../../UnlockServer.Wpf/Services/PhoneBeaconVerifier.cs" Link="PhoneBeaconVerifier.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Services/PhoneBeaconDiagnostics.cs" Link="PhoneBeaconDiagnostics.cs" />
     <Compile Include="../../UnlockServer.Wpf/Services/PhoneCandidatePolicy.cs" Link="PhoneCandidatePolicy.cs" />
     <Compile Include="../../UnlockServer.Wpf/Services/DeviceStore.cs" Link="DeviceStore.cs" />
   </ItemGroup>
