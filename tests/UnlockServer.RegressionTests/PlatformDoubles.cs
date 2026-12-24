@@ -47,8 +47,13 @@ namespace System.Windows.Threading
     public class Dispatcher
     {
         private readonly Queue<Action> queue = new Queue<Action>();
-        public void BeginInvoke(Action action) { lock (queue) queue.Enqueue(action); }
-        public bool CheckAccess() => true;
+        public object BeginInvoke(Action action)
+        {
+            lock (queue) queue.Enqueue(action);
+            return null;
+        }
+        public bool HasAccess { get; set; } = true;
+        public bool CheckAccess() => HasAccess;
         public void Drain()
         {
             while (true)
@@ -141,19 +146,32 @@ namespace UnlockServer
     public static class WanClient
     {
         public static int Locks, Unlocks, LockThread;
-        public static bool SessionLocked;
+        public static Func<CancellationToken, bool> RemoteUnlock;
+        public static bool? SessionLocked;
+        public static Func<bool> LockRequest;
         public static uint CurrentSessionId = 7;
         public static bool IsConfigValid = true;
         public static bool UnlockResult = true;
         public static string UnlockError;
-        public static bool IsSessionLocked() => SessionLocked;
-        public static void LockPc() { Locks++; LockThread = Environment.CurrentManagedThreadId; }
-        public static bool TryUnlockRemote(out bool ok, out string error)
+        public static bool IsSessionLocked() => QueryCurrentSessionLocked() ?? false;
+        internal static bool? QueryCurrentSessionLocked() => SessionLocked;
+        public static bool LockPc()
+        {
+            Locks++;
+            LockThread = Environment.CurrentManagedThreadId;
+            return LockRequest?.Invoke() ?? true;
+        }
+        public static bool TryUnlockRemote(out bool ok, out string error, CancellationToken cancellation = default)
         {
             Unlocks++;
-            ok = UnlockResult;
+            ok = RemoteUnlock != null ? RemoteUnlock(cancellation) : UnlockResult;
             error = ok ? null : (UnlockError ?? "synthetic remote unlock failure");
             return true;
+        }
+        public static bool UnlockPc(CancellationToken cancellation = default)
+        {
+            Unlocks++;
+            return RemoteUnlock?.Invoke(cancellation) ?? UnlockResult;
         }
         public static bool isConfigVal() => IsConfigValid;
     }
@@ -168,19 +186,23 @@ namespace UnlockServer
         }
         public static bool ClickUnlock, Available, UnlockResult = true;
         public static uint ClickSession = 7;
+        public static Guid ClickId;
+        public static Guid? HintClickId;
         public static uint? RequestedSession, HintSession;
         public static string Hint;
         public static int Requests;
+        public static Func<uint?, CancellationToken, bool> LocalRequest;
         public static bool CanUnlock() => Available;
-        public static bool RequestUnlock(uint? targetSession = null)
+        public static bool RequestUnlock(uint? targetSession = null, CancellationToken cancellation = default)
         {
             Requests++;
             RequestedSession = targetSession;
-            return UnlockResult;
+            return LocalRequest?.Invoke(targetSession, cancellation) ?? UnlockResult;
         }
-        public static bool ConsumeUnlockNow(out uint sessionId)
+        public static bool ConsumeUnlockNow(out uint sessionId, out Guid clickId)
         {
             sessionId = ClickSession;
+            clickId = ClickId;
             var result = ClickUnlock; ClickUnlock = false; return result;
         }
         public static bool ConsumeUnlockCancel() => false;
@@ -197,6 +219,12 @@ namespace UnlockServer
             PresencePresent = false;
         }
         public static void WriteUnlockHint(string hint, uint? sessionId = null) { Hint = hint; HintSession = sessionId; }
+        public static void WriteUnlockHint(string hint, uint sessionId, Guid clickId)
+        {
+            Hint = hint;
+            HintSession = sessionId;
+            HintClickId = clickId;
+        }
         public static void ClearUnlockWarn() { }
         public static void WriteUnlockWarn(int seconds) { }
     }
@@ -212,6 +240,7 @@ namespace UnlockServer.Views
     }
     public class ActionToast
     {
+        public static readonly ActionToast Empty = new ActionToast();
         public Action Cancel, Timeout;
         public bool Dismissed;
         public void Dismiss() { Dismissed = true; }

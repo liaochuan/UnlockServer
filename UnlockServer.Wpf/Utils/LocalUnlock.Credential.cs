@@ -299,7 +299,7 @@ namespace UnlockServer
                 var protectedBytes = ProtectCredential(payloadBytes, entropy);
                 try
                 {
-                    WriteCredentialAtomically(protectedBytes);
+                    WriteCredentialAtomicallyInternal(protectedBytes);
                 }
                 finally
                 {
@@ -424,7 +424,7 @@ namespace UnlockServer
 #endif
         }
 
-        private static void WriteCredentialAtomically(byte[] protectedBytes)
+        private static void WriteCredentialAtomicallyInternal(byte[] protectedBytes)
         {
             string tempPath = CredPath + ".tmp";
             string previousPath = CredPath + ".prev";
@@ -632,7 +632,7 @@ namespace UnlockServer
                     File.Delete(backupPath);
                 }
                 WriteProtectedNewFile(backupPath, legacyBlob);
-                WriteCredentialAtomically(migratedBlob);
+                WriteCredentialAtomicallyInternal(migratedBlob);
                 credentialReplaced = true;
 
                 var verifyBlob = ReadTrustedSmallFile(CredPath, MaxCredentialFileBytes);
@@ -675,7 +675,7 @@ namespace UnlockServer
             {
                 if (credentialReplaced && legacyBlob != null)
                 {
-                    WriteCredentialAtomically(legacyBlob);
+                    WriteCredentialAtomicallyInternal(legacyBlob);
                     restored = true;
                     TryDeleteTrustedFile(backupPath);
                 }

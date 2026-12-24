@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
@@ -22,6 +25,9 @@ namespace UnlockServer
         public const string InstallArg = "--install-local-unlock";
         public const string UninstallArg = "--uninstall-local-unlock";
         private const string PulseEventSddl = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+        private const string ProviderRegistryPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\";
+        private const string ProviderComKey = @"CLSID\" + ProviderGuid;
+        private const string StageSuffix = ".tmp";
 
         private static EventWaitHandle _pulse;
 
@@ -276,6 +282,31 @@ namespace UnlockServer
             }
         }
 
+        internal static bool HasLocalUnlockArtifacts()
+        {
+            var installed = GetSecureDllPath();
+            if (HasSavedCredential() || File.Exists(installed)) return true;
+            try
+            {
+                return FindFileStages(CredPath).Any() || FindFileStages(installed).Any() ||
+                    RegistryKeyExists(RegistryHive.LocalMachine, ProviderRegistryPath + ProviderGuid) ||
+                    RegistryKeyExists(RegistryHive.LocalMachine, ProviderRegistryPath + ProviderGuid.Trim('{', '}')) ||
+                    RegistryKeyExists(RegistryHive.ClassesRoot, ProviderComKey);
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine($"检查本机解锁卸载状态失败: {ex.Message}");
+                return true;
+            }
+        }
+
+        private static bool RegistryKeyExists(RegistryHive hive, string path)
+        {
+            using (var root = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64))
+            using (var key = root.OpenSubKey(path))
+                return key != null;
+        }
+
         public static bool CanUnlock()
         {
             return IsProviderRegistered() && HasSavedCredential();
@@ -287,6 +318,8 @@ namespace UnlockServer
                 return "本机解锁已启用";
             if (IsProviderRegistered() && !HasSavedCredential())
                 return "组件已安装，请填写 Windows 密码";
+            if (HasLocalUnlockArtifacts())
+                return "本机解锁仍有残留，请重试卸载";
             return "尚未安装本机解锁组件";
         }
 
@@ -322,6 +355,59 @@ namespace UnlockServer
                 if (isAdmins) adminsFull = true;
             }
             return systemFull && adminsFull;
+        }
+
+        private static void WriteCredentialAtomically(string path, byte[] protectedBytes)
+        {
+            var stage = CreateStagePath(path);
+            bool ownsStage = false;
+            try
+            {
+                using (var file = new FileStream(stage, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    ownsStage = true;
+                    file.Write(protectedBytes, 0, protectedBytes.Length);
+                    file.Flush(true);
+                }
+
+                if (File.Exists(path))
+                    File.Replace(stage, path, null);
+                else
+                    File.Move(stage, path);
+                ownsStage = false;
+            }
+            finally
+            {
+                if (ownsStage)
+                    TryDeleteFile(stage);
+            }
+        }
+
+        private static string CreateStagePath(string path) => path + "." + Guid.NewGuid().ToString("N") + StageSuffix;
+
+        private static IEnumerable<string> FindFileStages(string destination)
+        {
+            var prefix = Path.GetFileName(destination) + ".";
+            try
+            {
+                return Directory.GetFiles(Path.GetDirectoryName(destination), prefix + "*" + StageSuffix)
+                    .Where(path =>
+                    {
+                        var name = Path.GetFileNameWithoutExtension(path);
+                        return string.Equals(Path.GetExtension(path), StageSuffix, StringComparison.OrdinalIgnoreCase) &&
+                            name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                            Guid.TryParseExact(name.Substring(prefix.Length), "N", out _);
+                    });
+            }
+            catch (DirectoryNotFoundException) { return Array.Empty<string>(); }
+        }
+
+        private static bool TryRemovePublishedFiles(string path)
+        {
+            var removed = TryDeleteFile(path);
+            foreach (var stage in FindFileStages(path))
+                removed &= TryDeleteFile(stage);
+            return removed;
         }
 
         public static EventWaitHandle EnsurePulseEvent()
@@ -373,15 +459,22 @@ namespace UnlockServer
             catch { }
         }
 
+        [DllImport("kernel32.dll")]
+        private static extern ulong GetTickCount64();
+
         public static void WriteUnlockWarn(int seconds)
         {
             try
             {
-                var expiry = DateTime.UtcNow.AddSeconds(seconds > 0 ? seconds : 1).Ticks
-                    .ToString(CultureInfo.InvariantCulture);
-                WriteTrustedAsciiFile(WarnPath, expiry);
+                var duration = Math.Max(1, seconds);
+                var started = GetTickCount64();
+                var expiry = DateTime.UtcNow.AddSeconds(duration).Ticks;
+                var deadline = started + (ulong)duration * 1000;
+                // 首字段是旧版 Provider 理解的到期 ticks；后两字段使用单调时钟统一倒计时。
+                WriteTrustedAsciiFile(WarnPath, string.Format(CultureInfo.InvariantCulture,
+                    "{0}|{1}|{2}", expiry, started, deadline));
                 TryDeleteTrustedIpcFile(CancelPath);
-                TryDeleteTrustedIpcFile(HintPath);
+                Channel(WanClient.CurrentSessionId).ClearFinishedClickHint();
                 Pulse();
             }
             catch (Exception ex)
@@ -413,25 +506,26 @@ namespace UnlockServer
             }
         }
 
-        public static bool ConsumeUnlockNow(out uint sessionId)
+        public static bool ConsumeUnlockNow(out uint sessionId, out Guid clickId)
         {
             // 只接收当前物理控制台上的点击；远程会话不能借本机蓝牙发起登录。
             sessionId = WanClient.WTSGetActiveConsoleSessionId();
-            return sessionId != uint.MaxValue && Channel(sessionId).ConsumeClick(DateTime.UtcNow);
+            clickId = Guid.Empty;
+            return sessionId != uint.MaxValue && Channel(sessionId).ConsumeClick(out clickId);
         }
 
-        public static void WriteUnlockHint(string code, uint? sessionId = null)
+        public static void WriteUnlockHint(string code, uint sessionId, Guid clickId)
         {
             try
             {
                 var value = code ?? "";
-                if (value != "away" && value != "fail" && value != "waiting" && value != "timeout")
+                if (value != "" && value != "away" && value != "fail" && value != "waiting" && value != "timeout")
                 {
                     LogHelper.WriteLine("拒绝写入非法解锁提示码");
                     return;
                 }
-                WriteTrustedAsciiFile(Channel(sessionId ?? WanClient.CurrentSessionId).PathFor("hint"), value);
-                Pulse();
+                if (Channel(sessionId).WriteClickHint(clickId, value))
+                    Pulse();
             }
             catch (Exception ex)
             {
@@ -441,23 +535,22 @@ namespace UnlockServer
 
         public static void ClearUnlockHint()
         {
-            if (!PathEntryExists(HintPath))
-                return;
-            if (TryDeleteTrustedIpcFile(HintPath))
+            if (Channel(WanClient.CurrentSessionId).ClearFinishedClickHint())
                 Pulse();
         }
 
-        public static bool RequestUnlock(uint? targetSessionId = null)
+        public static bool RequestUnlock(uint? targetSessionId = null, CancellationToken cancellation = default)
         {
             var sessionId = targetSessionId ?? WanClient.CurrentSessionId;
             try
             {
-                if (!CanUnlock() || sessionId == uint.MaxValue) return false;
+                if (cancellation.IsCancellationRequested || !CanUnlock() || sessionId == uint.MaxValue) return false;
                 if (targetSessionId.HasValue && sessionId != WanClient.WTSGetActiveConsoleSessionId())
                     return false;
 
                 LogHelper.WriteLine($"请求本机解锁：进程会话 {WanClient.CurrentSessionId}，目标会话 {sessionId}");
-                var ok = Channel(sessionId).Request(Pulse);
+                var ok = Channel(sessionId).Request(Pulse, cancellation: cancellation);
+                if (cancellation.IsCancellationRequested) return false;
                 LogHelper.WriteLine(ok ? $"会话 {sessionId} 已确认解锁" :
                     $"会话 {sessionId} 未确认解锁：认证失败或等待超时；请确认主程序与锁屏组件均已更新并重新加载");
                 return ok;
@@ -531,10 +624,30 @@ namespace UnlockServer
             }
         }
 
+        internal static bool IsProviderUpdateAvailable()
+        {
+            var packaged = FindProviderDll();
+            return File.Exists(packaged) && IsTrustedProviderSource(packaged) &&
+                ShouldUpdateProvider(packaged, GetSecureDllPath());
+        }
+
+        private static bool ShouldUpdateProvider(string packaged, string installed)
+        {
+            if (!File.Exists(packaged)) return false;
+            if (!File.Exists(installed)) return true;
+            using (var sha = SHA256.Create())
+            using (var source = File.OpenRead(packaged))
+            using (var target = File.OpenRead(installed))
+            {
+                return source.Length != target.Length ||
+                    !sha.ComputeHash(source).SequenceEqual(sha.ComputeHash(target));
+            }
+        }
+
         public static bool RelaunchElevatedToUninstall()
         {
             if (IsAdministrator())
-                return RunElevatedUninstall() == 0 && !IsProviderRegistered();
+                return RunElevatedUninstall() == 0 && !HasLocalUnlockArtifacts();
 
             try
             {
@@ -546,10 +659,8 @@ namespace UnlockServer
                     UseShellExecute = true,
                     Verb = "runas"
                 };
-                var p = Process.Start(psi);
-                if (p == null) return false;
-                p.WaitForExit(60000);
-                return p.ExitCode == 0 && !IsProviderRegistered();
+                using (var p = Process.Start(psi))
+                    return p != null && p.WaitForExit(60000) && p.ExitCode == 0 && !HasLocalUnlockArtifacts();
             }
             catch (Exception ex)
             {
@@ -562,18 +673,18 @@ namespace UnlockServer
         {
             try
             {
-                UnregisterProvider();
-                RemoveLegacyProviderKey();
-                DeleteFileForUninstall(CredPath);
-                DeleteFileForUninstall(EntropyPath);
-                DeleteFileForUninstall(CredPath + ".tmp");
-                DeleteFileForUninstall(CredPath + ".prev");
-                DeleteFileForUninstall(CredPath + ".legacy.bak");
-                DeleteFileForUninstall(RequestPath);
-                DeleteFileForUninstall(WarnPath);
-                DeleteFileForUninstall(CancelPath);
-                DeleteFileForUninstall(NowPath);
-                DeleteFileForUninstall(HintPath);
+                var removed = UnregisterProvider();
+                removed &= RemoveLegacyProviderKey();
+                removed &= TryRemovePublishedFiles(CredPath);
+                removed &= DeleteFileForUninstall(EntropyPath);
+                removed &= DeleteFileForUninstall(CredPath + ".tmp");
+                removed &= DeleteFileForUninstall(CredPath + ".prev");
+                removed &= DeleteFileForUninstall(CredPath + ".legacy.bak");
+                removed &= DeleteFileForUninstall(RequestPath);
+                removed &= DeleteFileForUninstall(WarnPath);
+                removed &= DeleteFileForUninstall(CancelPath);
+                removed &= DeleteFileForUninstall(NowPath);
+                removed &= DeleteFileForUninstall(HintPath);
                 bool dataDirSafe = false;
                 try
                 {
@@ -588,16 +699,19 @@ namespace UnlockServer
                     {
                         var parts = Path.GetFileName(file).Split('.');
                         var kind = parts[parts.Length - 1];
+                        bool claimedClick = kind.StartsWith("now-", StringComparison.Ordinal) &&
+                            Guid.TryParseExact(kind.Substring(4), "N", out _);
                         uint session;
                         if ((parts.Length == 2 || (parts.Length == 3 && uint.TryParse(parts[1], out session))) &&
-                            (kind == "req" || kind == "result" || kind == "now" || kind == "warn" || kind == "cancel" || kind == "hint" || kind == "presence"))
-                            DeleteFileForUninstall(file);
+                            (claimedClick || kind == "req" || kind == "req-lock" || kind == "result" ||
+                                kind == "now" || kind == "warn" || kind == "cancel" || kind == "hint" || kind == "presence"))
+                            removed &= DeleteFileForUninstall(file);
                     }
                 }
-                DeleteFileForUninstall(Path.Combine(DataDir, "provider.log"));
+                removed &= DeleteFileForUninstall(Path.Combine(DataDir, "provider.log"));
 
                 var dest = GetSecureDllPath();
-                DeleteFileForUninstall(dest);
+                removed &= TryRemovePublishedFiles(dest);
                 try
                 {
                     var dir = Path.GetDirectoryName(dest);
@@ -610,8 +724,14 @@ namespace UnlockServer
                 }
                 catch { }
 
-                LogHelper.WriteLine("本机解锁组件已卸载");
-                return 0;
+                if (removed && !HasLocalUnlockArtifacts())
+                {
+                    LogHelper.WriteLine("本机解锁组件已卸载");
+                    return 0;
+                }
+
+                LogHelper.WriteLine("本机解锁卸载未完成，仍需清理组件或已保存的密码。");
+                return 1;
             }
             catch (Exception ex)
             {
@@ -620,27 +740,24 @@ namespace UnlockServer
             }
         }
 
-        private static void UnregisterProvider()
+        private static bool TryDeleteFile(string path)
         {
-            try
-            {
-                using (var classes = RegistryKey.OpenBaseKey(RegistryHive.ClassesRoot, RegistryView.Registry64))
-                    classes.DeleteSubKeyTree(@"CLSID\" + ProviderGuid, false);
-            }
-            catch { }
+            string reason;
+            if (IpcSecurity.TryDeleteFileNoFollow(path, out reason)) return true;
+            LogHelper.WriteLine($"删除失败 {path}: {reason}");
+            return false;
+        }
 
-            try
-            {
-                using (var lm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
-                    lm.DeleteSubKeyTree(
-                        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\" + ProviderGuid,
-                        false);
-            }
-            catch { }
+        private static bool UnregisterProvider()
+        {
+            var providerRemoved = TryDeleteRegistryTree(RegistryHive.LocalMachine, ProviderRegistryPath + ProviderGuid);
+            var comRemoved = TryDeleteRegistryTree(RegistryHive.ClassesRoot, ProviderComKey);
+            return providerRemoved && comRemoved;
         }
 
         public static int RunElevatedInstall()
         {
+            bool hadProviderKey = false, hadComKey = false, registrationAttempted = false;
             try
             {
                 var dll = FindProviderDll();
@@ -706,10 +823,26 @@ namespace UnlockServer
                     }
                 }
 
+                hadProviderKey = RegistryKeyExists(RegistryHive.LocalMachine, ProviderRegistryPath + ProviderGuid);
+                hadComKey = RegistryKeyExists(RegistryHive.ClassesRoot, ProviderComKey);
+                EnsurePulseEvent();
+
                 bool sameFile = string.Equals(Path.GetFullPath(dll), Path.GetFullPath(dest),
                     StringComparison.OrdinalIgnoreCase);
+                registrationAttempted = true;
                 if (!sameFile)
-                    File.Copy(dll, dest, true);
+                {
+                    PublishProviderDll(dll, dest, stage =>
+                    {
+                        ProtectDllAcl(stage);
+                        if (!string.Equals(sourceHash, ComputeFileSha256Hex(stage), StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("暂存的 Provider 文件 SHA-256 与源文件不一致");
+                    }, () => RegisterProvider(dest));
+                }
+                else
+                {
+                    RegisterProvider(dest);
+                }
                 ProtectDllAcl(dest);
                 if (!string.Equals(sourceHash, ComputeFileSha256Hex(dest), StringComparison.OrdinalIgnoreCase))
                     throw new IOException("复制后的 Provider 文件 SHA-256 与源文件不一致");
@@ -717,7 +850,6 @@ namespace UnlockServer
                 if (!IpcSecurity.IsTrustedAdminFile(dest, out verifyReason))
                     throw new UnauthorizedAccessException("Provider 目标文件收紧后校验失败: " + verifyReason);
 
-                RegisterProvider(dest);
                 RemoveLegacyProviderKey();
                 if (!IsProviderRegistered())
                     throw new UnauthorizedAccessException("Provider 注册后校验失败：InprocServer32 路径与受信安装路径不一致");
@@ -728,8 +860,36 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
+                if (registrationAttempted)
+                {
+                    if (!hadProviderKey)
+                        TryDeleteRegistryTree(RegistryHive.LocalMachine, ProviderRegistryPath + ProviderGuid);
+                    if (!hadComKey)
+                        TryDeleteRegistryTree(RegistryHive.ClassesRoot, ProviderComKey);
+                }
                 LogHelper.WriteLine($"安装本机解锁失败: {LogRedactor.ForException(ex)}");
                 return 1;
+            }
+        }
+
+        private static void PublishProviderDll(string packaged, string installed, Action<string> secureStage,
+            Action register)
+        {
+            var stage = CreateStagePath(installed);
+            try
+            {
+                File.Copy(packaged, stage, false);
+                secureStage(stage);
+                // Keep the installed file available until permissions and registration are ready.
+                register();
+                if (File.Exists(installed))
+                    File.Replace(stage, installed, null);
+                else
+                    File.Move(stage, installed);
+            }
+            finally
+            {
+                TryDeleteFile(stage);
             }
         }
 
@@ -770,11 +930,12 @@ namespace UnlockServer
             return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ProviderDllName);
         }
 
-        private static void DeleteFileForUninstall(string path)
+        private static bool DeleteFileForUninstall(string path)
         {
             string reason;
-            if (!IpcSecurity.TryDeleteFileNoFollow(path, out reason))
-                LogHelper.WriteLine($"卸载时未能移除文件 {path}: {reason}");
+            if (IpcSecurity.TryDeleteFileNoFollow(path, out reason)) return true;
+            LogHelper.WriteLine($"卸载时未能移除文件 {path}: {reason}");
+            return false;
         }
 
         private static bool IsCredentialDataFile(string path)
@@ -964,22 +1125,28 @@ namespace UnlockServer
                 throw new UnauthorizedAccessException("安装目录 DACL 缺少预期权限");
         }
 
-        private static void RemoveLegacyProviderKey()
+        private static bool RemoveLegacyProviderKey()
+            => TryDeleteRegistryTree(RegistryHive.LocalMachine, ProviderRegistryPath + ProviderGuid.Trim('{', '}'));
+
+        private static bool TryDeleteRegistryTree(RegistryHive hive, string path)
         {
             try
             {
-                var bare = ProviderGuid.Trim('{', '}');
-                using (var lm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
-                    lm.DeleteSubKeyTree(
-                        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\" + bare, false);
+                using (var root = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64))
+                    root.DeleteSubKeyTree(path, false);
+                return true;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine($"删除注册项失败 {path}: {ex.Message}");
+                return false;
+            }
         }
 
         private static void RegisterProvider(string dllPath)
         {
             using (var classes = RegistryKey.OpenBaseKey(RegistryHive.ClassesRoot, RegistryView.Registry64))
-            using (var clsid = classes.CreateSubKey(@"CLSID\" + ProviderGuid))
+            using (var clsid = classes.CreateSubKey(ProviderComKey))
             {
                 clsid.SetValue(null, "UnlockServer Credential Provider");
                 using (var inproc = clsid.CreateSubKey("InprocServer32"))
@@ -990,8 +1157,7 @@ namespace UnlockServer
             }
 
             using (var lm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
-            using (var cp = lm.CreateSubKey(
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\" + ProviderGuid))
+            using (var cp = lm.CreateSubKey(ProviderRegistryPath + ProviderGuid))
             {
                 cp.SetValue(null, "UnlockServer");
             }

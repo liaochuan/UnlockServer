@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using UnlockServer.ViewModels;
 
 namespace UnlockServer.Models
@@ -22,6 +23,8 @@ namespace UnlockServer.Models
             {
                 Name = Name, Address = Address, Rssi = Rssi, Type = Type,
                 IsPaired = IsPaired, IsConnected = IsConnected, LastSeen = LastSeen,
+                MetadataTimestamp = MetadataTimestamp, SignalTimestamp = SignalTimestamp,
+                ClassicPairing = ClassicPairing, BlePairing = BlePairing,
                 IsUnlockPhone = IsUnlockPhone,
                 IsUnpairedPhoneBeacon = IsUnpairedPhoneBeacon,
                 BeaconPayload = BeaconPayload == null ? null : (byte[])BeaconPayload.Clone()
@@ -116,10 +119,21 @@ namespace UnlockServer.Models
             set => SetProperty(ref _lastSeen, value);
         }
 
+        internal long MetadataTimestamp { get; set; }
+        internal long? SignalTimestamp { get; set; }
+        internal bool? ClassicPairing { get; set; }
+        internal bool? BlePairing { get; set; }
+
         public bool HasRecentSignal(DateTime now, int timeoutSeconds)
         {
+            var timeout = Math.Max(timeoutSeconds, MinimumPresenceTimeoutSeconds);
+            if (SignalTimestamp.HasValue)
+            {
+                var age = (Stopwatch.GetTimestamp() - (double)SignalTimestamp.Value) / Stopwatch.Frequency;
+                return age >= 0 && age <= timeout;
+            }
             return LastSeen != DateTime.MinValue && LastSeen <= now &&
-                (now - LastSeen).TotalSeconds <= Math.Max(timeoutSeconds, MinimumPresenceTimeoutSeconds);
+                (now - LastSeen).TotalSeconds <= timeout;
         }
 
         /// <summary>当前设备类型对应的在场静默窗口（秒）。</summary>
@@ -134,8 +148,14 @@ namespace UnlockServer.Models
         /// </summary>
         public bool HasRecentPresence(DateTime now, int timeoutSeconds)
         {
+            var timeout = Math.Max(timeoutSeconds, PresenceSilenceSeconds);
+            if (SignalTimestamp.HasValue)
+            {
+                var age = (Stopwatch.GetTimestamp() - (double)SignalTimestamp.Value) / Stopwatch.Frequency;
+                return age >= 0 && age <= timeout;
+            }
             return LastSeen != DateTime.MinValue && LastSeen <= now &&
-                (now - LastSeen).TotalSeconds <= Math.Max(timeoutSeconds, PresenceSilenceSeconds);
+                (now - LastSeen).TotalSeconds <= timeout;
         }
 
         /// <summary>

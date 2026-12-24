@@ -37,31 +37,37 @@ namespace UnlockServer.Services
 
             try
             {
-                ReadNonSensitiveSettings(settings);
-
-                try
+                var files = new ConfigurationFiles(OperateIniFile.IniFileName, DevicesPath);
+                using (var lease = files.Open(readOnlyAllowed: true))
                 {
-                    string migrationMessage;
-                    if (_secretStore.TryMigrateFromLegacyIni(OperateIniFile.IniFileName, out migrationMessage))
+                    if (lease != null) files.Recover();
+                    using (OpenExistingFile(OperateIniFile.IniFileName))
+                        ReadNonSensitiveSettings(settings, DevicesPath);
+
+                    try
                     {
-                        SecretMigrationSucceeded = true;
-                        SecretMigrationMessage = migrationMessage ?? "";
-                        LogHelper.WriteLine("旧版远程凭据已迁移到管理员加密存储");
-                        // 迁移可能把旧版 AES 加密的 ip/pt/address 转为明文，重新读取非敏感项。
-                        ReadNonSensitiveSettings(settings);
+                        string migrationMessage;
+                        if (_secretStore.TryMigrateFromLegacyIni(OperateIniFile.IniFileName, out migrationMessage))
+                        {
+                            SecretMigrationSucceeded = true;
+                            SecretMigrationMessage = migrationMessage ?? "";
+                            LogHelper.WriteLine("旧版远程凭据已迁移到管理员加密存储");
+                            // 迁移可能把旧版 AES 加密的 ip/pt/address 转为明文，重新读取非敏感项。
+                            ReadNonSensitiveSettings(settings, DevicesPath);
+                        }
+                        else if (!ConfigNotice.IsBenignMigrationMessage(migrationMessage))
+                        {
+                            SecretMigrationFailed = true;
+                            SecretMigrationMessage = migrationMessage ?? "";
+                            LogHelper.WriteLine("旧版远程凭据未迁移: " + SecretMigrationMessage);
+                        }
                     }
-                    else if (!ConfigNotice.IsBenignMigrationMessage(migrationMessage))
+                    catch (Exception ex)
                     {
                         SecretMigrationFailed = true;
-                        SecretMigrationMessage = migrationMessage ?? "";
-                        LogHelper.WriteLine("旧版远程凭据未迁移: " + SecretMigrationMessage);
+                        SecretMigrationMessage = "旧版配置迁移异常: " + ex.GetType().Name;
+                        LogHelper.WriteLine("旧版远程凭据迁移异常: " + ex.GetType().Name);
                     }
-                }
-                catch (Exception ex)
-                {
-                    SecretMigrationFailed = true;
-                    SecretMigrationMessage = "旧版配置迁移异常: " + ex.GetType().Name;
-                    LogHelper.WriteLine("旧版远程凭据迁移异常: " + ex.GetType().Name);
                 }
 
                 var secrets = LoadRemoteSecrets();
@@ -71,11 +77,12 @@ namespace UnlockServer.Services
 
                 HardenConfigFile(OperateIniFile.IniFileName, "配置");
                 HardenConfigFile(DevicesPath, "设备");
-                settings.AutoStart = AutoStartHelper.IsExists();
+                settings.AutoStart = AutoStartHelper.GetStatus() == AutoStartStatus.Current;
             }
             catch (Exception ex)
             {
                 LogHelper.WriteLine($"加载配置失败: {ex.GetType().Name}");
+                throw;
             }
 
             WanClient.reloadConfig();
@@ -83,70 +90,19 @@ namespace UnlockServer.Services
         }
 
         /// <summary>
-        /// 仅写入非敏感设置到 INI；机密由 SaveRemoteSecrets 单独写入 SecretStore。
+        /// 保存非敏感设置到 INI 与 devices.json（暂存后原子替换并支持中断恢复）；机密由 SaveRemoteSecrets 单独写入 SecretStore。
         /// </summary>
         public bool SaveSettings(AppSettings settings)
         {
             try
             {
-                OperateIniFile.WriteIniString("setting", "ip", settings.ServerIp ?? "");
-                OperateIniFile.WriteIniString("setting", "pt", settings.ServerPort.ToString());
-                OperateIniFile.WriteIniString("setting", "protocolmode",
-                    RemoteUnlockProtocol.NormalizeModeSetting(settings.RemoteProtocolMode));
-                OperateIniFile.WriteIniInt("setting", "remotefallback", settings.AllowRemoteFallback ? 1 : 0);
-                OperateIniFile.WriteIniString("setting", "rssi", settings.RssiThreshold.ToString());
-                OperateIniFile.WriteIniString("setting", "address", settings.DeviceAddress ?? "");
-                OperateIniFile.WriteIniInt("setting", "type", settings.BluetoothType);
-                OperateIniFile.WriteIniInt("setting", "autolock", settings.AutoLock ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "autounlock", settings.AutoUnlock ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "manuallock", settings.ManualLock ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "manualunlock", settings.ManualUnlock ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "lockwhenseen", settings.LockWhenSeen ? 1 : 0);
-
-                // 保存延迟设置
-                OperateIniFile.WriteIniInt("setting", "lockdelay", settings.LockDelay);
-                OperateIniFile.WriteIniInt("setting", "unlockdelay", settings.UnlockDelay);
-                OperateIniFile.WriteIniInt("setting", "actionwarn", settings.ActionWarnSeconds);
-                OperateIniFile.WriteIniInt("setting", "lockonlyidle", settings.LockOnlyWhenIdle ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "idlelock", settings.IdleLockSeconds);
-                OperateIniFile.WriteIniInt("setting", "hysteresis", settings.HysteresisDb);
-                OperateIniFile.WriteIniInt("setting", "presencetimeout", settings.PresenceTimeout);
-                OperateIniFile.WriteIniInt("setting", "requireall", settings.RequireAllDevices ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "localunlock", settings.UseLocalUnlock ? 1 : 0);
-                // 仅高级配置 INI 可控制旧版未认证广播开关；不提供普通 UI 开关。
-                OperateIniFile.WriteIniInt("setting", "allowlegacyphonebeacon", settings.AllowLegacyPhoneBeacon ? 1 : 0);
-                if (!SaveDevices(settings.Devices))
+                if (!SaveConfiguration(settings, OperateIniFile.IniFileName, DevicesPath))
                 {
-                    LogHelper.WriteLine("保存配置失败: 设备列表写入失败");
+                    LogHelper.WriteLine("保存配置失败: 配置文件只读或写入被拒绝");
                     return false;
                 }
-
-                if (settings.Devices != null && settings.Devices.Count > 0)
-                {
-                    var first = settings.Devices[0];
-                    settings.DeviceAddress = string.IsNullOrEmpty(first.Name)
-                        ? first.Address
-                        : $"{first.Name}[{first.Address}]";
-                    settings.BluetoothType = first.BluetoothType;
-                    OperateIniFile.WriteIniString("setting", "address", settings.DeviceAddress ?? "");
-                    OperateIniFile.WriteIniInt("setting", "type", settings.BluetoothType);
-                }
-
                 HardenConfigFile(OperateIniFile.IniFileName, "配置");
                 HardenConfigFile(DevicesPath, "设备");
-
-                if (settings.AutoStart)
-                {
-                    AutoStartHelper.AddStart();
-                }
-                else
-                {
-                    if (AutoStartHelper.IsExists())
-                    {
-                        AutoStartHelper.RemoveStart();
-                    }
-                }
-
                 return true;
             }
             catch (Exception ex)
@@ -154,6 +110,76 @@ namespace UnlockServer.Services
                 LogHelper.WriteLine($"保存配置失败: {ex.GetType().Name}");
                 return false;
             }
+        }
+
+        internal static bool SaveConfiguration(AppSettings settings, string iniPath, string devicesPath)
+        {
+            var first = settings.Devices != null && settings.Devices.Count > 0 ? settings.Devices[0] : null;
+            var legacyAddress = first == null ? "" : string.IsNullOrEmpty(first.Name)
+                ? first.Address
+                : $"{first.Name}[{first.Address}]";
+            var legacyType = first?.BluetoothType ?? settings.BluetoothType;
+
+            var files = new ConfigurationFiles(iniPath, devicesPath);
+            using (files.Open())
+            {
+                if (!files.Save(
+                    stage => WriteIniSettings(settings, stage, legacyAddress, legacyType),
+                    stage => SaveDevices(settings.Devices, stage)))
+                    return false;
+            }
+
+            settings.DeviceAddress = legacyAddress;
+            settings.BluetoothType = legacyType;
+            return true;
+        }
+
+        /// <summary>
+        /// 启动时在配置锁与可读性校验下读取非敏感配置；占用/不可读时抛出 IOException，由界面提示重试。
+        /// </summary>
+        internal static AppSettings LoadConfiguration(string devicesPath)
+        {
+            var settings = new AppSettings();
+            var files = new ConfigurationFiles(OperateIniFile.IniFileName, devicesPath);
+            using (var lease = files.Open(readOnlyAllowed: true))
+            {
+                if (lease != null) files.Recover();
+                using (OpenExistingFile(OperateIniFile.IniFileName))
+                    ReadNonSensitiveSettings(settings, devicesPath);
+            }
+            return settings;
+        }
+
+        private static bool WriteIniSettings(AppSettings settings, string path, string legacyAddress, int legacyType)
+        {
+            bool Write(string key, string value) =>
+                OperateIniFile.WriteIniData("setting", key, value ?? "", path);
+            bool WriteNumber(string key, int value) => Write(key, value.ToString());
+
+            // 不把任何远程凭据或本机密码写入 INI。
+            return Write("ip", settings.ServerIp) &&
+                WriteNumber("pt", settings.ServerPort) &&
+                Write("protocolmode", RemoteUnlockProtocol.NormalizeModeSetting(settings.RemoteProtocolMode)) &&
+                WriteNumber("remotefallback", settings.AllowRemoteFallback ? 1 : 0) &&
+                WriteNumber("rssi", settings.RssiThreshold) &&
+                Write("address", legacyAddress) &&
+                WriteNumber("type", legacyType) &&
+                WriteNumber("autolock", settings.AutoLock ? 1 : 0) &&
+                WriteNumber("autounlock", settings.AutoUnlock ? 1 : 0) &&
+                WriteNumber("manuallock", settings.ManualLock ? 1 : 0) &&
+                WriteNumber("manualunlock", settings.ManualUnlock ? 1 : 0) &&
+                WriteNumber("lockwhenseen", settings.LockWhenSeen ? 1 : 0) &&
+                WriteNumber("lockdelay", settings.LockDelay) &&
+                WriteNumber("unlockdelay", settings.UnlockDelay) &&
+                WriteNumber("actionwarn", settings.ActionWarnSeconds) &&
+                WriteNumber("lockonlyidle", settings.LockOnlyWhenIdle ? 1 : 0) &&
+                WriteNumber("idlelock", settings.IdleLockSeconds) &&
+                WriteNumber("hysteresis", settings.HysteresisDb) &&
+                WriteNumber("presencetimeout", settings.PresenceTimeout) &&
+                WriteNumber("requireall", settings.RequireAllDevices ? 1 : 0) &&
+                WriteNumber("localunlock", settings.UseLocalUnlock ? 1 : 0) &&
+                // 仅高级配置 INI 可控制旧版未认证广播开关；不提供普通 UI 开关。
+                WriteNumber("allowlegacyphonebeacon", settings.AllowLegacyPhoneBeacon ? 1 : 0);
         }
 
         /// <summary>
@@ -203,7 +229,7 @@ namespace UnlockServer.Services
             }
         }
 
-        private static void ReadNonSensitiveSettings(AppSettings settings)
+        private static void ReadNonSensitiveSettings(AppSettings settings, string devicesPath)
         {
             settings.ServerIp = OperateIniFile.ReadIniString("setting", "ip", "127.0.0.1");
 
@@ -238,17 +264,7 @@ namespace UnlockServer.Services
             settings.UseLocalUnlock = OperateIniFile.ReadIniInt("setting", "localunlock", 1) == 1;
             settings.AllowLegacyPhoneBeacon = OperateIniFile.ReadIniInt("setting", "allowlegacyphonebeacon", 0) == 1;
 
-            settings.Devices = LoadDevices();
-            if (settings.Devices.Count == 0 && !string.IsNullOrWhiteSpace(settings.DeviceAddress))
-            {
-                settings.Devices.Add(new BoundDevice
-                {
-                    Name = ExtractName(settings.DeviceAddress),
-                    Address = ExtractAddress(settings.DeviceAddress),
-                    BluetoothType = settings.BluetoothType,
-                    Enabled = true
-                });
-            }
+            settings.Devices = LoadBindings(devicesPath ?? DevicesPath, settings.DeviceAddress, settings.BluetoothType);
         }
 
         /// <summary>
@@ -256,8 +272,7 @@ namespace UnlockServer.Services
         /// </summary>
         public void SaveSetting(string key, string value)
         {
-            OperateIniFile.WriteIniString("setting", key, value);
-            HardenConfigFile(OperateIniFile.IniFileName, "配置");
+            SaveLegacySetting(() => OperateIniFile.WriteIniString("setting", key, value));
         }
 
         /// <summary>
@@ -265,8 +280,7 @@ namespace UnlockServer.Services
         /// </summary>
         public void SaveDeviceAddress(string address)
         {
-            OperateIniFile.WriteIniString("setting", "address", address);
-            HardenConfigFile(OperateIniFile.IniFileName, "配置");
+            SaveSetting("address", address);
         }
 
         /// <summary>
@@ -274,43 +288,75 @@ namespace UnlockServer.Services
         /// </summary>
         public void SaveBluetoothType(int type)
         {
-            OperateIniFile.WriteIniInt("setting", "type", type);
-            HardenConfigFile(OperateIniFile.IniFileName, "配置");
+            SaveLegacySetting(() => OperateIniFile.WriteIniInt("setting", "type", type));
+        }
+
+        private static void SaveLegacySetting(Func<bool> write)
+        {
+            try
+            {
+                var files = new ConfigurationFiles(OperateIniFile.IniFileName, DevicesPath);
+                using (files.Open())
+                {
+                    files.Recover();
+                    if (!write()) LogHelper.WriteLine("保存单项配置失败。");
+                }
+                HardenConfigFile(OperateIniFile.IniFileName, "配置");
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine("保存单项配置失败: " + ex.GetType().Name);
+            }
         }
 
         private static string DevicesPath =>
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "devices.json");
 
-        private static List<BoundDevice> LoadDevices()
+        internal static List<BoundDevice> LoadBindings(string path, string legacyAddress, int legacyType)
         {
-            try
-            {
-                if (!File.Exists(DevicesPath))
-                    return new List<BoundDevice>();
+            var devices = LoadDevices(path);
+            if (devices != null) return devices;
 
-                var ser = new DataContractJsonSerializer(typeof(List<BoundDevice>));
-                using (var fs = File.OpenRead(DevicesPath))
-                {
-                    return (ser.ReadObject(fs) as List<BoundDevice>) ?? new List<BoundDevice>();
-                }
-            }
-            catch (Exception ex)
+            devices = new List<BoundDevice>();
+            if (!string.IsNullOrWhiteSpace(legacyAddress))
             {
-                LogHelper.WriteLine($"加载设备列表失败: {ex.GetType().Name}");
-                return new List<BoundDevice>();
+                devices.Add(new BoundDevice
+                {
+                    Name = ExtractName(legacyAddress),
+                    Address = ExtractAddress(legacyAddress),
+                    BluetoothType = legacyType,
+                    Enabled = true
+                });
+            }
+            return devices;
+        }
+
+        private static List<BoundDevice> LoadDevices(string path)
+        {
+            using (var stream = OpenExistingFile(path))
+            {
+                if (stream == null) return null;
+                var serializer = new DataContractJsonSerializer(typeof(List<BoundDevice>));
+                return serializer.ReadObject(stream) as List<BoundDevice> ??
+                    throw new InvalidDataException("绑定设备文件格式无效。");
             }
         }
 
-        private static bool SaveDevices(List<BoundDevice> devices)
+        private static FileStream OpenExistingFile(string path)
         {
-            string error;
-            if (!DeviceStore.TrySave(DevicesPath, devices, out error))
+            try { return File.OpenRead(path); }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+
+        private static void SaveDevices(List<BoundDevice> devices, string path)
+        {
+            var serializer = new DataContractJsonSerializer(typeof(List<BoundDevice>));
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                LogHelper.WriteLine("保存设备列表失败: " + error);
-                return false;
+                serializer.WriteObject(stream, devices ?? new List<BoundDevice>());
+                stream.Flush(true);
             }
-            HardenConfigFile(DevicesPath, "设备");
-            return true;
         }
 
         /// <summary>

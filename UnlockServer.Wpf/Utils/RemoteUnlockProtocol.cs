@@ -5,6 +5,7 @@ using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace UnlockServer
 {
@@ -417,9 +418,15 @@ namespace UnlockServer
         /// legacy 保留旧请求格式与 IsSessionLocked()==false 判定，并记录明确日志。
         /// </summary>
         public static bool ExecuteUnlock(RemoteProtocolMode mode, string host, int port, string username,
-            string password, string tlsSpkiPinSha256, Func<bool> isSessionLocked, out string error)
+            string password, string tlsSpkiPinSha256, Func<bool> isSessionLocked, out string error,
+            CancellationToken cancellation = default)
         {
             error = null;
+            if (cancellation.IsCancellationRequested)
+            {
+                error = "请求已取消";
+                return false;
+            }
             try
             {
                 if (mode == RemoteProtocolMode.V2)
@@ -435,7 +442,7 @@ namespace UnlockServer
 
                     string responseText;
                     if (!SslTcpClient.RunClient(host, port, requestJson, tlsSpkiPinSha256,
-                            out responseText, out error))
+                            out responseText, out error, cancellation))
                     {
                         LogHelper.WriteLine("远程解锁失败: " + error);
                         return false;
@@ -479,7 +486,7 @@ namespace UnlockServer
 
                 string legacyResponseText;
                 if (!SslTcpClient.RunClient(host, port, legacyRequestJson, tlsSpkiPinSha256,
-                        out legacyResponseText, out error))
+                        out legacyResponseText, out error, cancellation))
                 {
                     LogHelper.WriteLine("远程解锁失败: " + error);
                     return false;

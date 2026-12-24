@@ -109,26 +109,48 @@ namespace UnlockServer
         /// spkiPinSha256 为空时使用系统信任链 + 主机名校验；非空时使用 SPKI 固定。
         /// </summary>
         public static bool RunClient(string host, int port, string requestJson, string spkiPinSha256,
-            out string responseText, out string error)
+            out string responseText, out string error, CancellationToken cancellation = default)
         {
             return RunClient(host, port, requestJson, spkiPinSha256, TotalTimeoutMs, ConnectTimeoutMs,
-                out responseText, out error);
+                out responseText, out error, cancellation);
         }
 
         internal static bool RunClient(string host, int port, string requestJson, string spkiPinSha256,
-            int totalTimeoutMs, int connectTimeoutMs, out string responseText, out string error)
+            int totalTimeoutMs, int connectTimeoutMs, out string responseText, out string error,
+            CancellationToken cancellation = default)
         {
-            ClientResult result = Task.Run(() => RunClientAsync(host, port, requestJson, spkiPinSha256,
-                totalTimeoutMs, connectTimeoutMs)).GetAwaiter().GetResult();
+            ClientResult result = Task.Run(() => RunClientCoreAsync(host, port, requestJson, spkiPinSha256,
+                totalTimeoutMs, connectTimeoutMs, cancellation)).GetAwaiter().GetResult();
             responseText = result.ResponseText;
             error = result.Error;
             return result.Success;
         }
 
-        private static async Task<ClientResult> RunClientAsync(string host, int port, string requestJson,
-            string spkiPinSha256, int totalTimeoutMs, int connectTimeoutMs)
+        internal static async Task<bool> RunClientAsync(string host, int port, string requestJson,
+            CancellationToken cancellation, TimeSpan timeout)
+        {
+            if (timeout <= TimeSpan.Zero || timeout.TotalMilliseconds > int.MaxValue)
+                return false;
+            int totalMs = (int)timeout.TotalMilliseconds;
+            int connectMs = Math.Min(totalMs, ConnectTimeoutMs);
+            // 兼容旧调用：允许空请求先完成连接/握手（仍受超时与取消约束）。
+            var payload = string.IsNullOrEmpty(requestJson) ? "{}" : requestJson;
+            var result = await RunClientCoreAsync(host, port, payload, "", totalMs, connectMs, cancellation)
+                .ConfigureAwait(false);
+            if (result.Success && !string.IsNullOrEmpty(result.ResponseText))
+                LogHelper.WriteLine("TLS 响应字节数: " + Encoding.UTF8.GetByteCount(result.ResponseText));
+            return result.Success;
+        }
+
+        private static async Task<ClientResult> RunClientCoreAsync(string host, int port, string requestJson,
+            string spkiPinSha256, int totalTimeoutMs, int connectTimeoutMs, CancellationToken cancellation)
         {
             var result = new ClientResult();
+            if (cancellation.IsCancellationRequested)
+            {
+                result.Error = "请求已取消";
+                return result;
+            }
             if (totalTimeoutMs <= 0 || connectTimeoutMs <= 0)
             {
                 result.Error = "超时配置无效";
@@ -181,7 +203,7 @@ namespace UnlockServer
             try
             {
                 var connection = await OpenTlsStreamAsync(host, port, pinMode, normalizedPin,
-                    deadline, connectTimeoutMs).ConfigureAwait(false);
+                    deadline, connectTimeoutMs, cancellation).ConfigureAwait(false);
                 if (!connection.Success)
                 {
                     result.Error = string.IsNullOrEmpty(connection.Error) ? "TLS 握手失败" : connection.Error;
@@ -191,7 +213,7 @@ namespace UnlockServer
                 sslStream = connection.Stream;
 
                 pendingTask = sslStream.WriteAsync(requestBytes, 0, requestBytes.Length);
-                if (!await WaitForAsync(pendingTask, deadline, 0).ConfigureAwait(false))
+                if (!await WaitForAsync(pendingTask, deadline, 0, cancellation).ConfigureAwait(false))
                 {
                     aborted = true;
                     result.Error = "发送请求超时";
@@ -212,7 +234,7 @@ namespace UnlockServer
                 pendingTask = null;
 
                 pendingTask = sslStream.FlushAsync();
-                if (!await WaitForAsync(pendingTask, deadline, 0).ConfigureAwait(false))
+                if (!await WaitForAsync(pendingTask, deadline, 0, cancellation).ConfigureAwait(false))
                 {
                     aborted = true;
                     result.Error = "发送请求超时";
@@ -247,7 +269,7 @@ namespace UnlockServer
                         }
                         Task<int> readTask = sslStream.ReadAsync(buffer, 0, buffer.Length);
                         pendingTask = readTask;
-                        if (!await WaitForAsync(readTask, deadline, 0).ConfigureAwait(false))
+                        if (!await WaitForAsync(readTask, deadline, 0, cancellation).ConfigureAwait(false))
                         {
                             aborted = true;
                             result.ResponseText = null;
@@ -373,7 +395,7 @@ namespace UnlockServer
             try
             {
                 connection = await OpenTlsStreamAsync(host, port, pinMode, normalizedPin,
-                    deadline, connectTimeoutMs).ConfigureAwait(false);
+                    deadline, connectTimeoutMs, default(CancellationToken)).ConfigureAwait(false);
                 if (!connection.Success)
                 {
                     result.Error = string.IsNullOrEmpty(connection.Error) ? "TLS 握手失败" : connection.Error;
@@ -404,7 +426,7 @@ namespace UnlockServer
         }
 
         private static async Task<ConnectionResult> OpenTlsStreamAsync(string host, int port, bool pinMode,
-            string normalizedPin, Deadline deadline, int connectTimeoutMs)
+            string normalizedPin, Deadline deadline, int connectTimeoutMs, CancellationToken cancellation)
         {
             var result = new ConnectionResult();
             TcpClient tcp = null;
@@ -441,7 +463,13 @@ namespace UnlockServer
                     return result;
                 }
                 pendingTask = connectTask;
-                if (!await WaitForAsync(connectTask, deadline, connectWait).ConfigureAwait(false))
+                if (cancellation.IsCancellationRequested)
+                {
+                    aborted = true;
+                    result.Error = "请求已取消";
+                    return result;
+                }
+                if (!await WaitForAsync(connectTask, deadline, connectWait, cancellation).ConfigureAwait(false))
                 {
                     aborted = true;
                     bool deadlineExpired = deadline.IsExpired;
@@ -490,7 +518,7 @@ namespace UnlockServer
                 // 握手（含吊销检查）异步执行并由总截止时间约束；超时后关闭底层连接中止挂起操作。
                 Task authTask = stream.AuthenticateAsClientAsync(host, null, SslProtocols.Tls12, !pinMode);
                 pendingTask = authTask;
-                if (!await WaitForAsync(authTask, deadline, 0).ConfigureAwait(false))
+                if (!await WaitForAsync(authTask, deadline, 0, cancellation).ConfigureAwait(false))
                 {
                     aborted = true;
                     result.Error = "TLS 握手超时";
@@ -544,8 +572,14 @@ namespace UnlockServer
             }
         }
 
-        private static async Task<bool> WaitForAsync(Task task, Deadline deadline, int maxWaitMs)
+        private static async Task<bool> WaitForAsync(Task task, Deadline deadline, int maxWaitMs,
+            CancellationToken cancellation)
         {
+            if (cancellation.IsCancellationRequested)
+            {
+                ObserveFault(task);
+                return false;
+            }
             int remaining = deadline.RemainingMs;
             if (remaining <= 0)
             {
@@ -560,7 +594,7 @@ namespace UnlockServer
             }
             if (!task.IsCompleted)
             {
-                using (var cts = new CancellationTokenSource())
+                using (var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
                 {
                     Task delay = Task.Delay(wait, cts.Token);
                     Task completed = await Task.WhenAny(task, delay).ConfigureAwait(false);
@@ -572,7 +606,7 @@ namespace UnlockServer
                     }
                 }
             }
-            if (deadline.IsExpired)
+            if (deadline.IsExpired || cancellation.IsCancellationRequested)
             {
                 ObserveFault(task);
                 return false;

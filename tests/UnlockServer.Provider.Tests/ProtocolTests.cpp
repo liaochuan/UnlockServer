@@ -1,7 +1,9 @@
-#define WIN32_LEAN_AND_MEAN
+﻿#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <shlobj.h>
+#include <shlwapi.h>
 #include <string>
 #include <vector>
 #include <cstdio>
@@ -14,6 +16,14 @@
 // BUILTIN\Administrators、DACL 仅 SYSTEM/Administrators，并走真实生产校验。
 static std::wstring testRoot;
 static DWORD testConsole = 0xFFFFFFFF;
+static bool failStopEvent = false;
+static bool failWorkerStart = false;
+static LONG failWorkerWait = 0;
+static LONG mouseDowns = 0;
+static ULONGLONG testUptime = 0;
+static ULONGLONG testFileTime = 0;
+static int workerStarts = 0;
+static HANDLE testWorker = nullptr;
 
 static HANDLE RawCreateFile(const std::wstring& path, DWORD access, DWORD share,
     LPSECURITY_ATTRIBUTES sa, DWORD disposition, DWORD flags)
@@ -41,10 +51,63 @@ static HANDLE TestCreateFile(const wchar_t* path, DWORD access, DWORD share, LPS
 static BOOL TestDeleteFile(const wchar_t* path) { return DeleteFileW(Redirect(path).c_str()); }
 static HANDLE TestCreateEvent(LPSECURITY_ATTRIBUTES sa, BOOL manual, BOOL initial, const wchar_t* name)
 {
+    if (!name && failStopEvent)
+    {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     auto testName = L"Local\\UnlockServer.ProtocolTest." + std::to_wstring(GetCurrentProcessId());
     return CreateEventW(sa, manual, initial, name ? testName.c_str() : nullptr);
 }
+static HANDLE TestCreateThread(LPSECURITY_ATTRIBUTES security, SIZE_T stackSize, LPTHREAD_START_ROUTINE start,
+    LPVOID argument, DWORD flags, LPDWORD id)
+{
+    ++workerStarts;
+    if (failWorkerStart)
+    {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    HANDLE thread = CreateThread(security, stackSize, start, argument, flags, id);
+    if (thread)
+        DuplicateHandle(GetCurrentProcess(), thread, GetCurrentProcess(), &testWorker, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    return thread;
+}
+static DWORD TestWait(DWORD count, const HANDLE* handles, BOOL waitAll, DWORD timeout)
+{
+    if (InterlockedExchange(&failWorkerWait, 0))
+        return WAIT_FAILED;
+    return WaitForMultipleObjects(count, handles, waitAll, timeout);
+}
+// Worker notification tests must never touch the real lock desktop or send input.
+static HDESK TestOpenInputDesktop(DWORD, BOOL, ACCESS_MASK) { return nullptr; }
+static HDESK TestOpenDesktop(LPCWSTR, DWORD, BOOL, ACCESS_MASK) { return nullptr; }
+static BOOL TestEnumWindows(WNDENUMPROC, LPARAM) { return TRUE; }
+static BOOL TestEnumDesktopWindows(HDESK, WNDENUMPROC, LPARAM) { return TRUE; }
+static UINT TestSendInput(UINT count, LPINPUT input, int)
+{
+    for (UINT i = 0; i < count; ++i)
+    {
+        if (input[i].type == INPUT_MOUSE && (input[i].mi.dwFlags & MOUSEEVENTF_LEFTDOWN))
+            InterlockedIncrement(&mouseDowns);
+    }
+    return count;
+}
 static DWORD TestConsoleId() { return testConsole; }
+static ULONGLONG TestTickCount64() { return testUptime ? testUptime : GetTickCount64(); }
+static void TestSystemTimeAsFileTime(FILETIME* time)
+{
+    if (!testFileTime)
+    {
+        GetSystemTimeAsFileTime(time);
+        return;
+    }
+    ULARGE_INTEGER ticks;
+    ticks.QuadPart = testFileTime;
+    time->dwLowDateTime = ticks.LowPart;
+    time->dwHighDateTime = ticks.HighPart;
+}
+
 static bool CreateJunction(const std::wstring& link, const std::wstring& target)
 {
     if (!CreateDirectoryW(target.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
@@ -68,8 +131,19 @@ static bool CreateJunction(const std::wstring& link, const std::wstring& target)
 #define CreateFileW TestCreateFile
 #define DeleteFileW TestDeleteFile
 #define CreateEventW TestCreateEvent
+#define CreateThread TestCreateThread
+#define WaitForMultipleObjects TestWait
+#define OpenInputDesktop TestOpenInputDesktop
+#define OpenDesktopW TestOpenDesktop
+#define EnumWindows TestEnumWindows
+#define EnumDesktopWindows TestEnumDesktopWindows
+#define SendInput TestSendInput
 #define WTSGetActiveConsoleSessionId TestConsoleId
+#define GetTickCount64 TestTickCount64
+#define GetSystemTimeAsFileTime TestSystemTimeAsFileTime
 #include "../../UnlockServer.Provider/Provider.cpp"
+#undef GetTickCount64
+#undef GetSystemTimeAsFileTime
 
 static void Check(bool condition, const char* message)
 {
@@ -350,12 +424,15 @@ static void Request(unsigned long long ticks, const std::string& nonce)
 
 static bool ParseNonceAndTicks(const std::string& text, unsigned long long& ticks, char nonce[33])
 {
-    if (!ReadNonceToken(text.c_str(), nonce)) return false;
-    const char* sep = strchr(text.c_str(), '|');
-    if (!sep) return false;
+    const size_t sep = text.find('|');
+    if (sep == std::string::npos) return false;
+    const size_t baseLength = sep + 1 + 32;
+    if (text.size() != baseLength && text.size() != baseLength + 1 + 38) return false;
+    if (text.size() > baseLength && text[baseLength] != '|') return false;
+    if (!ReadNonceToken(text.substr(0, baseLength).c_str(), nonce)) return false;
     char* end = nullptr;
     ticks = _strtoui64(text.c_str(), &end, 10);
-    return end == sep && ticks > 0;
+    return end == text.c_str() + sep && ticks > 0;
 }
 
 static bool DaclOnlyAdminAllowAces(PACL dacl)
@@ -466,12 +543,12 @@ static void TruncateCredentialFile()
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     Check(ok, "truncate synthetic credential blob");
 }
-static void SaveDummyCredential(const wchar_t* sidOverride = nullptr)
+static void SaveDummyCredential(const wchar_t* sidOverride = nullptr, const char* username = "ProtocolTestUser")
 {
     std::wstring sid = sidOverride ? std::wstring(sidOverride) : CurrentUserSid();
     char sidUtf8[128] = {};
     WideCharToMultiByte(CP_UTF8, 0, sid.c_str(), -1, sidUtf8, sizeof(sidUtf8), nullptr, nullptr);
-    std::string value = std::string(".\nProtocolTestUser\nNotARealPassword\n") + sidUtf8;
+    std::string value = std::string(".\n") + username + "\nNotARealPassword\n" + sidUtf8;
     DATA_BLOB input = { (DWORD)value.size(), (BYTE*)value.data() }, entropy = { 32, testEntropy }, encrypted = {};
     Check(CryptProtectData(&input, nullptr, &entropy, nullptr, nullptr, CRYPTPROTECT_LOCAL_MACHINE, &encrypted) != FALSE,
         "protect synthetic test data with entropy");
@@ -479,6 +556,153 @@ static void SaveDummyCredential(const wchar_t* sidOverride = nullptr)
     Check(WriteBytesRaw(CredFilePath(), encrypted.pbData, encrypted.cbData), "save synthetic credentials in temp directory");
     Check(ApplyAdminOnlySecurity(CredFilePath(), false, true), "credential file is admin-owned admin-only");
     LocalFree(encrypted.pbData);
+}
+
+static void CheckClickRetryTimeout()
+{
+    testConsole = CurrentSessionId();
+    Check(WriteNowFile() && HintCode() == 3, "first click records its own waiting state");
+    std::string firstNow = Read(kNowPath);
+    unsigned long long ticks = 0;
+    char firstNonce[33] = {};
+    Check(ParseNonceAndTicks(firstNow, ticks, firstNonce), "click now file carries ticks and nonce");
+    Check(WriteNowFile(), "retry publishes a second click");
+    std::string secondNow = Read(kNowPath);
+    char secondNonce[33] = {};
+    Check(ParseNonceAndTicks(secondNow, ticks, secondNonce), "retry now file carries ticks and nonce");
+    Check(strcmp(firstNonce, secondNonce) != 0, "retry uses a fresh nonce");
+    DeleteProviderFile(kNowPath);
+    DeleteProviderFile(kHintPath);
+
+    const char* waiting = "waiting|10000|{11111111-1111-1111-1111-111111111111}";
+    Check(WriteTextFile(kHintPath.c_str(), waiting), "write click waiting hint fixture");
+    testUptime = 34000;
+    Check(HintCode() == 3, "click waiting hint stays pending before its deadline");
+    testUptime = 35000;
+    Check(HintCode() == 4, "click waiting hint times out at its own deadline");
+    testUptime = 0;
+    DeleteProviderFile(kHintPath);
+}
+
+static void CheckCountdownLastSecond()
+{
+    testFileTime = 100000000;
+    const auto expiry = std::to_string(NowDotNetTicks() + 9000000);
+    Check(WriteTextFile(kWarnPath.c_str(), expiry.c_str()), "write isolated subsecond countdown");
+    int seconds = 0;
+    Check(GetWarnRemain(&seconds) && seconds == 1, "countdown remains visible during its final second");
+    testFileTime += 9000000;
+    Check(!GetWarnRemain(&seconds) && seconds == 0, "countdown disappears at expiry");
+
+    const auto tagged = std::to_string(NowDotNetTicks() + 20000000) + "|10000|12000";
+    Check(WriteTextFile(kWarnPath.c_str(), tagged.c_str()), "write isolated monotonic countdown");
+    testUptime = 10500;
+    testFileTime += 36000000000;
+    Check(GetWarnRemain(&seconds) && seconds == 2, "a wall clock jump forward cannot expire a countdown");
+    testFileTime = 100000000;
+    testUptime = 11999;
+    Check(GetWarnRemain(&seconds) && seconds == 1, "a wall clock jump backward cannot extend a countdown");
+    testUptime = 12000;
+    Check(!GetWarnRemain(&seconds) && seconds == 0, "a monotonic countdown expires on schedule");
+    testUptime = 9999;
+    Check(!GetWarnRemain(&seconds), "a countdown created later in a previous uptime is ignored");
+    testUptime = 0;
+    testFileTime = 0;
+    DeleteProviderFile(kWarnPath);
+}
+
+class TestUser : public ICredentialProviderUser
+{
+public:
+    TestUser(const wchar_t* username, const wchar_t* sid) : _name(QualifiedAccount(L".", username)), _sid(sid) {}
+    IFACEMETHODIMP QueryInterface(REFIID, void**) { return E_NOINTERFACE; }
+    IFACEMETHODIMP_(ULONG) AddRef() { return 1; }
+    IFACEMETHODIMP_(ULONG) Release() { return 1; }
+    IFACEMETHODIMP GetSid(LPWSTR* sid) { return SHStrDupW(_sid, sid); }
+    IFACEMETHODIMP GetProviderID(GUID*) { return E_NOTIMPL; }
+    IFACEMETHODIMP GetStringValue(REFPROPERTYKEY key, LPWSTR* value)
+    {
+        *value = nullptr;
+        return IsEqualPropertyKey(key, PKEY_Identity_QualifiedUserName) ? SHStrDupW(_name.c_str(), value) : E_NOTIMPL;
+    }
+    IFACEMETHODIMP GetValue(REFPROPERTYKEY, PROPVARIANT*) { return E_NOTIMPL; }
+
+private:
+    std::wstring _name;
+    const wchar_t* _sid;
+};
+
+class TestUserArray : public ICredentialProviderUserArray
+{
+public:
+    TestUserArray(TestUser& first, TestUser* second) : _users{ &first, second } {}
+    IFACEMETHODIMP QueryInterface(REFIID, void**) { return E_NOINTERFACE; }
+    IFACEMETHODIMP_(ULONG) AddRef() { return 1; }
+    IFACEMETHODIMP_(ULONG) Release() { return 1; }
+    IFACEMETHODIMP SetProviderFilter(REFGUID) { return E_NOTIMPL; }
+    IFACEMETHODIMP GetAccountOptions(CREDENTIAL_PROVIDER_ACCOUNT_OPTIONS*) { return E_NOTIMPL; }
+    IFACEMETHODIMP GetCount(DWORD* count) { *count = _users[1] ? 2 : 1; return S_OK; }
+    IFACEMETHODIMP GetAt(DWORD index, ICredentialProviderUser** user)
+    {
+        *user = index < ARRAYSIZE(_users) ? _users[index] : nullptr;
+        return *user ? S_OK : E_INVALIDARG;
+    }
+
+private:
+    TestUser* _users[2];
+};
+
+static void CheckAccountAssociation()
+{
+    TestUser other(L"OtherSyntheticUser", L"S-1-5-21-1-2-3-1001");
+    const wchar_t* configuredSid = L"S-1-5-21-1-2-3-1002";
+    TestUser configured(L"ProtocolTestUser", configuredSid);
+    TestUserArray both(other, &configured);
+    SaveDummyCredential(L"S-1-5-21-1-2-3-1001");
+    auto* provider = new UnlockProvider();
+    Check(SUCCEEDED(provider->SetUsageScenario(CPUS_UNLOCK_WORKSTATION, 0)), "create test provider");
+    provider->SetUserArray(&both);
+    ICredentialProviderCredential* credential = nullptr;
+    Check(SUCCEEDED(provider->GetCredentialAt(0, &credential)), "configured account has a credential tile");
+    ICredentialProviderCredential2* tile = nullptr;
+    Check(SUCCEEDED(credential->QueryInterface(IID_ICredentialProviderCredential2, (void**)&tile)),
+        "credential exposes account association");
+    PWSTR sid = nullptr;
+    Check(SUCCEEDED(tile->GetUserSid(&sid)) && sid && wcscmp(sid, configuredSid) == 0,
+        "tile matches configured account even when another user is first and the stored SID is stale");
+    CoTaskMemFree(sid);
+
+    std::string nonce = NewTestNonce();
+    Request(NowDotNetTicks(), nonce);
+    CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE response;
+    CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION data = {};
+    CREDENTIAL_PROVIDER_STATUS_ICON icon;
+    PWSTR text = nullptr;
+    tile->GetSerialization(&response, &data, &text, &icon);
+    Check(response == CPGSR_RETURN_CREDENTIAL_FINISHED && data.rgbSerialization,
+        "a matching account can serialize the existing authorized request");
+    SecureZeroMemory(data.rgbSerialization, data.cbSerialization);
+    CoTaskMemFree(data.rgbSerialization);
+    tile->ReportResult(0, 0, &text, &icon);
+
+    SaveDummyCredential(nullptr, "OtherSyntheticUser");
+    nonce = NewTestNonce();
+    Request(NowDotNetTicks(), nonce);
+    tile->GetSerialization(&response, &data, &text, &icon);
+    Check(!data.rgbSerialization && Read(kResultPath) == nonce + "|fail",
+        "a configuration change cannot reuse a tile associated with a different account");
+    if (text) CoTaskMemFree(text);
+
+    SaveDummyCredential();
+    TestUserArray otherOnly(other, nullptr);
+    provider->SetUserArray(&otherOnly);
+    DWORD count = 1, selected = 0;
+    BOOL autoLogon = TRUE;
+    provider->GetCredentialCount(&count, &selected, &autoLogon);
+    Check(count == 0 && !autoLogon, "no tile is offered for an unrelated listed account");
+    tile->Release();
+    credential->Release();
+    provider->Release();
 }
 
 int wmain(int argc, wchar_t** argv)
@@ -643,28 +867,28 @@ int wmain(int argc, wchar_t** argv)
         Check(SetFileOwnerToCurrentUser(CredFilePath()), "make credential file current-user owned fixture");
         Check(!IsTrustedIpcFile(kCredPath), "real trust check rejects current-user-owned credential file");
         wchar_t d[256], u[256], p[256], s[256];
-        Check(!DpapiUnprotectFile(kCredPath, d, u, p, s, 256),
+        Check(!DpapiUnprotectFile(kCredPath.c_str(), d, u, p, s, 256),
             "credential unprotect rejects current-user-owned credential file");
         SaveDummyCredential();
         Check(SetFileOwnerToCurrentUser(EntropyFilePath()), "make credential entropy current-user owned fixture");
         Check(!IsTrustedIpcFile(kCredEntropyPath), "real trust check rejects current-user-owned credential entropy");
         BYTE readEntropy[32] = {};
-        Check(!ReadCredentialEntropy(kCredEntropyPath, readEntropy),
+        Check(!ReadCredentialEntropy(kCredEntropyPath.c_str(), readEntropy),
             "credential entropy reader rejects current-user-owned entropy");
         SaveDummyCredential();
-        Check(ReadCredentialEntropy(kCredEntropyPath, readEntropy) &&
+        Check(ReadCredentialEntropy(kCredEntropyPath.c_str(), readEntropy) &&
             memcmp(readEntropy, testEntropy, sizeof(readEntropy)) == 0,
             "credential entropy is read from isolated admin-only test file");
         SaveDummyCredential();
         DeleteEntropyFile();
-        Check(!ReadCredentialEntropy(kCredEntropyPath, readEntropy),
+        Check(!ReadCredentialEntropy(kCredEntropyPath.c_str(), readEntropy),
             "missing credential entropy is rejected by reader");
         SaveDummyCredential();
 
         DeleteEntropyFile();
         std::wstring entropyTarget = testRoot + L"\\entropy-reparse-target";
         Check(CreateJunction(EntropyFilePath(), entropyTarget), "create entropy reparse junction");
-        Check(!ReadCredentialEntropy(kCredEntropyPath, readEntropy),
+        Check(!ReadCredentialEntropy(kCredEntropyPath.c_str(), readEntropy),
             "reparse-point credential entropy is rejected by reader");
         Check(!IsTrustedIpcFile(kCredEntropyPath),
             "real trust check rejects reparse-point credential entropy");
@@ -678,7 +902,7 @@ int wmain(int argc, wchar_t** argv)
         Check(CreateJunction(credLink, credTarget), "create credential reparse junction");
         Check(!IsTrustedIpcFile(kCredPath),
             "real trust check rejects reparse-point credential file");
-        Check(!DpapiUnprotectFile(kCredPath, d, u, p, s, 256),
+        Check(!DpapiUnprotectFile(kCredPath.c_str(), d, u, p, s, 256),
             "credential unprotect rejects reparse-point credential file");
         RemoveDirectoryW(credLink.c_str());
         RemoveDirectoryW(credTarget.c_str());
@@ -977,6 +1201,10 @@ int wmain(int argc, wchar_t** argv)
             CoTaskMemFree(titleDesc);
         }
         provider->Release();
+
+        CheckClickRetryTimeout();
+        CheckCountdownLastSecond();
+        CheckAccountAssociation();
 
         cred->Release();
         printf("Provider protocol tests passed without calling Windows logon.\n");

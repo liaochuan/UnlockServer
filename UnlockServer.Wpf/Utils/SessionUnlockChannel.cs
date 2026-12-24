@@ -1,5 +1,5 @@
 using System;
-using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Security.AccessControl;
@@ -12,7 +12,6 @@ namespace UnlockServer
     // 临时指令按目标会话隔离；接收方只读取自己的文件，不能抢走其他锁屏的请求。
     internal sealed class SessionUnlockChannel
     {
-        private static readonly ConcurrentDictionary<string, object> Gates = new ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         private readonly string _directory;
         private readonly uint _sessionId;
 
@@ -129,36 +128,136 @@ namespace UnlockServer
             try { File.Delete(path); } catch { }
         }
 
-        public bool ConsumeClick(DateTime now)
+        public bool ConsumeClick(out Guid clickId, DateTime? now = null)
+        {
+            clickId = Guid.Empty;
+            var path = PathFor("now");
+            if (!File.Exists(path)) return false;
+            if (!IpcSecurity.IsTrustedAdminFile(path, out _)) return false;
+
+            // Claim the file before reading. A new click can recreate the original path
+            // while this one is being read, without being deleted by this consumer.
+            var claim = PathFor("now-" + Guid.NewGuid().ToString("N"));
+            var claimed = false;
+            try
+            {
+                File.Move(path, claim);
+                claimed = true;
+                if (!IpcSecurity.IsTrustedAdminFile(claim, out _)) return false;
+                string raw;
+                try { raw = File.ReadAllText(claim); }
+                catch (IOException) { return false; }
+                catch (UnauthorizedAccessException) { return false; }
+                var parts = raw.Split('|');
+                if (parts.Length < 2 || parts.Length > 3) return false;
+                var time = parts[0];
+                var nowTicks = (now ?? DateTime.UtcNow).Ticks;
+                if (!long.TryParse(time, NumberStyles.None, CultureInfo.InvariantCulture, out var ticks) ||
+                    ticks <= 0 || ticks > nowTicks || nowTicks - ticks >= TimeSpan.FromSeconds(20).Ticks)
+                    return false;
+                string token = parts[1];
+                if (parts.Length == 3)
+                {
+                    if (!IsValidNonce(token) ||
+                        !Guid.TryParseExact(parts[2], "B", out var tagged) || tagged == Guid.Empty)
+                        return false;
+                    clickId = tagged;
+                    return true;
+                }
+                if (Guid.TryParseExact(token, "B", out var id) && id != Guid.Empty)
+                {
+                    clickId = id;
+                    return true;
+                }
+                // 兼容旧版 Provider 的 ticks|nonce 点击格式（无 clickId）。
+                return IsValidNonce(token);
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            finally
+            {
+                if (claimed)
+                {
+                    try { File.Delete(claim); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+        }
+
+        public bool WriteClickHint(Guid clickId, string code)
+            => UpdateHint(pending => IsPendingClick(pending, clickId), code);
+
+        public bool ClearFinishedClickHint()
+            => UpdateHint(hint => hint == "away" || hint == "fail" || hint == "timeout", "");
+
+        private static bool IsPendingClick(string pending, Guid clickId)
+        {
+            if (string.IsNullOrEmpty(pending)) return false;
+            var fields = pending.Split('|');
+            if (fields[0] != "waiting") return false;
+            if (clickId == Guid.Empty) return fields.Length <= 2;
+            return fields.Length == 3 && Guid.TryParseExact(fields[2], "B", out var pendingClick) &&
+                pendingClick == clickId;
+        }
+
+        private bool UpdateHint(Func<string, bool> canReplace, string code)
         {
             try
             {
-                var path = PathFor("now");
+                var path = PathFor("hint");
                 if (!File.Exists(path)) return false;
                 if (!IpcSecurity.IsTrustedAdminFile(path, out _)) return false;
-                string raw;
-                try { raw = File.ReadAllText(path); }
-                catch (IOException) { return false; }
-                catch (UnauthorizedAccessException) { return false; }
-                File.Delete(path);
-                if (!ParseRequest(raw, out var ticks, out _)) return false;
-                return ticks <= now.Ticks &&
-                    now.Ticks - ticks < TimeSpan.FromSeconds(20).Ticks;
+                // Both writers take a write-exclusive handle, so a retry cannot start
+                // between checking the click ID and publishing the old response.
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+                {
+                    if (stream.Length > 96) return false;
+                    string pending;
+                    using (var reader = new StreamReader(stream, Encoding.ASCII, false, 128, true))
+                        pending = reader.ReadToEnd();
+                    if (!canReplace(pending)) return false;
+
+                    var bytes = Encoding.ASCII.GetBytes(code);
+                    stream.Position = 0;
+                    stream.SetLength(0);
+                    stream.Write(bytes, 0, bytes.Length);
+                }
+                return true;
             }
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
         }
 
-        public bool Request(Action pulse, Action<int> delay = null, int attempts = 50)
+        public bool Request(Action pulse, Action<int> delay = null, int attempts = 50,
+            CancellationToken cancellation = default)
         {
-            var gate = Gates.GetOrAdd(Path.GetFullPath(PathFor("req")), _ => new object());
-            if (!Monitor.TryEnter(gate)) return false;
-            try { return RequestCore(pulse, delay ?? Thread.Sleep, attempts); }
-            finally { Monitor.Exit(gate); }
+            if (cancellation.IsCancellationRequested) return false;
+            try
+            {
+                EnsureDirectory(_directory);
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+
+            FileStream requestLock;
+            try
+            {
+                // Keep the same lock file across requests. Closing the handle also releases
+                // the lock when the requesting process exits unexpectedly.
+                requestLock = new FileStream(PathFor("req-lock"), FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+
+            using (requestLock)
+                return RequestCore(pulse, delay, attempts, cancellation);
         }
 
-        private bool RequestCore(Action pulse, Action<int> delay, int attempts)
+        private bool RequestCore(Action pulse, Action<int> delay, int attempts, CancellationToken cancellation)
         {
+            if (cancellation.IsCancellationRequested) return false;
             var ticks = DateTime.UtcNow.Ticks;
             var nonce = NewNonce();
             var content = ticks.ToString(CultureInfo.InvariantCulture) + "|" + nonce;
@@ -167,13 +266,21 @@ namespace UnlockServer
             bool wrote = false;
             try
             {
-                EnsureDirectory(_directory);
                 if (!TryWriteRequestFile(request, content)) return false;
                 wrote = true;
                 for (int i = 0; i < attempts; i++)
                 {
+                    if (cancellation.IsCancellationRequested) return false;
                     pulse();
-                    delay(400);
+                    if (delay == null)
+                    {
+                        if (cancellation.WaitHandle.WaitOne(400)) return false;
+                    }
+                    else
+                    {
+                        delay(400);
+                        if (cancellation.IsCancellationRequested) return false;
+                    }
                     if (!File.Exists(result)) continue;
                     if (!IpcSecurity.IsTrustedAdminFile(result, out _)) continue;
                     string reply;
@@ -189,19 +296,32 @@ namespace UnlockServer
             catch (UnauthorizedAccessException) { return false; }
             finally
             {
-                // 超时后仅撤回本次写入且仍可信的请求，避免误删其他请求或跟随不可信路径。
-                if (wrote)
+                // 超时/取消后仅撤回本次写入且仍可信的请求，避免误删其他请求或跟随不可信路径。
+                if (wrote) WithdrawRequest(request, content);
+            }
+        }
+
+        private static void WithdrawRequest(string request, string content)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try
                 {
-                    try
-                    {
-                        if (File.Exists(request) &&
-                            IpcSecurity.IsTrustedAdminFile(request, out _) &&
-                            File.ReadAllText(request) == content)
-                            File.Delete(request);
-                    }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
+                    if (!File.Exists(request)) return;
+                    if (!IpcSecurity.IsTrustedAdminFile(request, out _)) return;
+                    if (File.ReadAllText(request) != content) return;
+                    File.Delete(request);
+                    return;
                 }
+                catch (FileNotFoundException) { return; }
+                catch (DirectoryNotFoundException) { return; }
+                catch (IOException ex) when (attempt < 4 &&
+                    ((ex.HResult & 0xffff) == 32 || (ex.HResult & 0xffff) == 33))
+                {
+                    Thread.Sleep(25);
+                }
+                catch (IOException) { return; }
+                catch (UnauthorizedAccessException) { return; }
             }
         }
     }

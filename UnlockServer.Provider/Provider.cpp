@@ -1,24 +1,34 @@
-#define WIN32_LEAN_AND_MEAN
+﻿#define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <commctrl.h>
 #include <aclapi.h>
 #include <sddl.h>
 #include <bcrypt.h>
 #include <dpapi.h>
 #include <credentialprovider.h>
 #include <ntsecapi.h>
+#include <propkey.h>
 #include <strsafe.h>
+#include <shlobj.h>
 #include <shlguid.h>
 #include <shlwapi.h>
+#include <algorithm>
+#include <charconv>
+#include <climits>
+#include <memory>
 #include <stdlib.h>
 #include <new>
 #include <string>
+#include <vector>
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "credui.lib")
 #pragma comment(lib, "secur32.lib")
+#pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "bcrypt.lib")
@@ -35,8 +45,6 @@ static const GUID CLSID_UnlockServerProvider =
 static const wchar_t kProviderKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\{A31E8C27-9B14-4F6D-8E52-1C7A9D04E6B3}";
 static const wchar_t kEventName[] = L"Global\\UnlockServer.UnlockPulse";
-static const wchar_t kCredPath[] = L"C:\\ProgramData\\UnlockServer\\local.cred";
-static const wchar_t kCredEntropyPath[] = L"C:\\ProgramData\\UnlockServer\\cred.entropy";
 static DWORD CurrentSessionId()
 {
     DWORD id = 0xFFFFFFFF;
@@ -44,20 +52,51 @@ static DWORD CurrentSessionId()
     return id;
 }
 
-static std::wstring SessionPath(const wchar_t* kind)
+struct ProviderPaths
 {
-    return L"C:\\ProgramData\\UnlockServer\\unlock." + std::to_wstring(CurrentSessionId()) + L"." + kind;
+    std::wstring credential, entropy, request, warning, cancel, now, hint, result, presence, log;
+
+    ProviderPaths()
+    {
+        PWSTR programData = nullptr;
+        HRESULT hr = SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &programData);
+        std::wstring directory = SUCCEEDED(hr) && programData ? programData : L"";
+        CoTaskMemFree(programData);
+        if (directory.empty()) return;
+
+        directory += L"\\UnlockServer\\";
+        // Every LogonUI reads only its own session's request and feedback.
+        const auto session = directory + L"unlock." + std::to_wstring(CurrentSessionId()) + L".";
+        credential = directory + L"local.cred";
+        entropy = directory + L"cred.entropy";
+        log = directory + L"provider.log";
+        request = session + L"req";
+        warning = session + L"warn";
+        cancel = session + L"cancel";
+        now = session + L"now";
+        hint = session + L"hint";
+        result = session + L"result";
+        presence = session + L"presence";
+    }
+};
+
+static const ProviderPaths& Paths()
+{
+    // Shell folder lookup must run outside DllMain's loader lock.
+    static const ProviderPaths paths;
+    return paths;
 }
 
-// 每个 LogonUI 只消费自身会话的指令，RDP 与物理控制台不会抢同一个文件。
-static const std::wstring kReqPath = SessionPath(L"req");
-static const std::wstring kWarnPath = SessionPath(L"warn");
-static const std::wstring kCancelPath = SessionPath(L"cancel");
-static const std::wstring kNowPath = SessionPath(L"now");
-static const std::wstring kHintPath = SessionPath(L"hint");
-static const std::wstring kResultPath = SessionPath(L"result");
-static const std::wstring kPresencePath = SessionPath(L"presence");
-static const wchar_t kLogPath[] = L"C:\\ProgramData\\UnlockServer\\provider.log";
+#define kCredPath Paths().credential
+#define kCredEntropyPath Paths().entropy
+#define kReqPath Paths().request
+#define kWarnPath Paths().warning
+#define kCancelPath Paths().cancel
+#define kNowPath Paths().now
+#define kHintPath Paths().hint
+#define kResultPath Paths().result
+#define kPresencePath Paths().presence
+#define kLogPath Paths().log
 
 enum FieldId { FID_TILE = 0, FID_PROVIDER_LABEL = 1, FID_TITLE = 2, FID_SUBTITLE = 3, FID_UNLOCK_NOW = 4, FID_CANCEL = 5, FID_SUBMIT = 6, FID_COUNT = 7 };
 
@@ -127,7 +166,7 @@ static void ProvLog(const char* msg)
     sa.lpSecurityDescriptor = sd;
     sa.bInheritHandle = FALSE;
 
-    HANDLE h = CreateFileW(kLogPath, FILE_APPEND_DATA | READ_CONTROL | WRITE_DAC,
+    HANDLE h = CreateFileW(kLogPath.c_str(), FILE_APPEND_DATA | READ_CONTROL | WRITE_DAC,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         &sa, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h == INVALID_HANDLE_VALUE)
@@ -135,7 +174,7 @@ static void ProvLog(const char* msg)
         DWORD openError = GetLastError();
         if (openError == ERROR_FILE_NOT_FOUND || openError == ERROR_PATH_NOT_FOUND)
         {
-            h = CreateFileW(kLogPath, FILE_APPEND_DATA | READ_CONTROL | WRITE_DAC,
+            h = CreateFileW(kLogPath.c_str(), FILE_APPEND_DATA | READ_CONTROL | WRITE_DAC,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 &sa, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         }
@@ -194,8 +233,9 @@ static void SafeRelease(IUnknown** pp)
 {
     if (pp && *pp)
     {
-        (*pp)->Release();
+        auto* value = *pp;
         *pp = nullptr;
+        value->Release();
     }
 }
 
@@ -500,25 +540,69 @@ static bool GetWarnRemain(int* seconds)
     *seconds = 0;
     char raw[64] = {};
     if (!ReadUtf8File(kWarnPath.c_str(), raw, sizeof(raw))) return false;
-    unsigned long long ticks = 0;
-    if (sscanf_s(raw, "%llu", &ticks) != 1 || ticks == 0) return false;
-    unsigned long long nowTicks = NowDotNetTicks();
-    if (nowTicks >= ticks) return false;
-    *seconds = (int)((ticks - nowTicks) / 10000000ULL);
-    return *seconds > 0;
+    const auto end = raw + strlen(raw);
+    const auto separator = strchr(raw, '|');
+    unsigned long long deadline = 0;
+    const auto legacyEnd = separator ? separator : end;
+    const auto legacy = std::from_chars(raw, legacyEnd, deadline);
+    if (legacy.ec != std::errc() || legacy.ptr != legacyEnd || !deadline) return false;
+
+    unsigned long long now = 0;
+    unsigned long long ticksPerSecond = 10000000;
+    if (separator)
+    {
+        const auto deadlineSeparator = strchr(separator + 1, '|');
+        if (!deadlineSeparator) return false;
+        unsigned long long started = 0;
+        const auto start = std::from_chars(separator + 1, deadlineSeparator, started);
+        const auto expiry = std::from_chars(deadlineSeparator + 1, end, deadline);
+        if (start.ec != std::errc() || start.ptr != deadlineSeparator ||
+            expiry.ec != std::errc() || expiry.ptr != end) return false;
+        now = GetTickCount64();
+        if (now < started) return false;
+        ticksPerSecond = 1000;
+    }
+    else
+    {
+        now = NowDotNetTicks();
+    }
+    if (now >= deadline) return false;
+    *seconds = static_cast<int>((std::min)((deadline - now - 1) / ticksPerSecond + 1,
+        static_cast<unsigned long long>(INT_MAX)));
+    return true;
 }
 
-static void AttachInputDesktop()
+class InputDesktopAttachment
 {
-    HDESK input = OpenInputDesktop(0, FALSE,
-        DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP | GENERIC_ALL);
-    if (!input)
-        input = OpenDesktopW(L"Winlogon", 0, FALSE,
-            DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP | GENERIC_ALL);
-    if (!input) return;
-    SetThreadDesktop(input);
-    CloseDesktop(input);
-}
+public:
+    InputDesktopAttachment() : _original(GetThreadDesktop(GetCurrentThreadId()))
+    {
+        if (!_original) return;
+        constexpr ACCESS_MASK access = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP | GENERIC_ALL;
+        _input = OpenInputDesktop(0, FALSE, access);
+        if (!_input)
+            _input = OpenDesktopW(L"Winlogon", 0, FALSE, access);
+        if (_input && !SetThreadDesktop(_input))
+        {
+            CloseDesktop(_input);
+            _input = nullptr;
+        }
+    }
+
+    ~InputDesktopAttachment()
+    {
+        if (!_input) return;
+        SetThreadDesktop(_original);
+        CloseDesktop(_input);
+    }
+
+    InputDesktopAttachment(const InputDesktopAttachment&) = delete;
+    InputDesktopAttachment& operator=(const InputDesktopAttachment&) = delete;
+
+private:
+    HDESK _original;
+    HDESK _input = nullptr;
+};
 
 static void SendAbsMouse(int x, int y, DWORD extraFlags)
 {
@@ -570,9 +654,10 @@ static bool UserRecentlyActive(DWORD withinMs = 2500)
     return GetTickCount() - li.dwTime < withinMs;
 }
 
-static void DismissLockWallpaper()
+static void DismissLockWallpaper(HANDLE stop)
 {
-    AttachInputDesktop();
+    if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return;
+    InputDesktopAttachment desktop;
 
     HWND lockWnd = nullptr;
     EnumWindows(EnumLockWnd, (LPARAM)&lockWnd);
@@ -588,15 +673,18 @@ static void DismissLockWallpaper()
     if (h <= 0) h = 1080;
     int x = w / 2;
 
-    SendAbsMouse(x, h - 30, MOUSEEVENTF_LEFTDOWN);
-    Sleep(20);
-    for (int i = 1; i <= 10; i++)
+    if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return;
+    int y = h - 30;
+    SendAbsMouse(x, y, MOUSEEVENTF_LEFTDOWN);
+    bool stopped = WaitForSingleObject(stop, 20) != WAIT_TIMEOUT;
+    for (int i = 1; i <= 10 && !stopped; i++)
     {
-        SendAbsMouse(x, h - 30 - i * (h / 12), 0);
-        Sleep(12);
+        y = h - 30 - i * (h / 12);
+        SendAbsMouse(x, y, 0);
+        stopped = WaitForSingleObject(stop, 12) != WAIT_TIMEOUT;
     }
-    SendAbsMouse(x, 40, MOUSEEVENTF_LEFTUP);
-    Sleep(30);
+    SendAbsMouse(x, stopped ? y : 40, MOUSEEVENTF_LEFTUP);
+    if (stopped || WaitForSingleObject(stop, 30) != WAIT_TIMEOUT) return;
     SendAbsMouse(x, h / 2, 0);
     SendAbsMouse(x, h / 2, MOUSEEVENTF_LEFTDOWN);
     SendAbsMouse(x, h / 2, MOUSEEVENTF_LEFTUP);
@@ -651,6 +739,18 @@ static bool WriteTextFileSddl(const wchar_t* path, const char* text)
     return true;
 }
 
+static bool WriteHintFile(const char* text)
+{
+    // 与托管端独占写句柄协调：短暂重试共享冲突，避免点击/结果提示互相覆盖。
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+        if (WriteTextFileSddl(kHintPath.c_str(), text)) return true;
+        if (GetLastError() != ERROR_SHARING_VIOLATION) return false;
+        Sleep(10);
+    }
+    return false;
+}
+
 static void WriteResult(const char* nonce, const char* status)
 {
     if (!nonce || !IsLowerHexNonce32(nonce) || !status) return;
@@ -661,12 +761,24 @@ static void WriteResult(const char* nonce, const char* status)
 
 static int HintCode()
 {
-    char raw[32] = {};
+    char raw[96] = {};
     if (!ReadUtf8File(kHintPath.c_str(), raw, sizeof(raw))) return 0;
     if (strcmp(raw, "away") == 0) return 1;
     if (strcmp(raw, "fail") == 0) return 2;
     if (strcmp(raw, "waiting") == 0) return 3;
     if (strcmp(raw, "timeout") == 0) return 4;
+    constexpr char prefix[] = "waiting|";
+    constexpr size_t prefixLength = sizeof(prefix) - 1;
+    if (strncmp(raw, prefix, prefixLength) == 0)
+    {
+        ULONGLONG started = 0;
+        auto end = strchr(raw + prefixLength, '|');
+        if (!end) end = raw + strlen(raw);
+        auto parsed = std::from_chars(raw + prefixLength, end, started);
+        if (parsed.ec != std::errc() || parsed.ptr != end) return 0;
+        const auto now = GetTickCount64();
+        return started <= now && now - started < 25000 ? 3 : 4;
+    }
     return 0;
 }
 
@@ -688,12 +800,18 @@ static bool WriteNowFile()
     if (CurrentSessionId() != WTSGetActiveConsoleSessionId()) return false;
     char nonce[33] = {};
     if (!NewNonce32(nonce)) return false;
-    char line[96] = {};
-    sprintf_s(line, "%llu|%s", NowDotNetTicks(), nonce);
-    if (!WriteTextFileSddl(kHintPath.c_str(), "waiting")) return false;
+    GUID click = {};
+    wchar_t clickId[39] = {};
+    if (FAILED(CoCreateGuid(&click)) || !StringFromGUID2(click, clickId, ARRAYSIZE(clickId)))
+        return false;
+    char line[160] = {};
+    sprintf_s(line, "%llu|%s|%ls", NowDotNetTicks(), nonce, clickId);
+    char waiting[96] = {};
+    sprintf_s(waiting, "waiting|%llu|%ls", GetTickCount64(), clickId);
+    if (!WriteHintFile(waiting)) return false;
     if (!WriteTextFileSddl(kNowPath.c_str(), line))
     {
-        WriteTextFileSddl(kHintPath.c_str(), "fail");
+        WriteHintFile("fail");
         return false;
     }
     PulseUnlock();
@@ -710,7 +828,8 @@ static void WriteCancelFile()
 
 static bool DpapiUnprotectFile(const wchar_t* path, wchar_t* domain, wchar_t* user, wchar_t* pass, wchar_t* sid, DWORD cch)
 {
-    domain[0] = user[0] = pass[0] = 0;
+    domain[0] = user[0] = 0;
+    if (pass) pass[0] = 0;
     if (sid) sid[0] = 0;
 
     if (!IsTrustedIpcFile(path))
@@ -720,7 +839,7 @@ static bool DpapiUnprotectFile(const wchar_t* path, wchar_t* domain, wchar_t* us
     }
 
     BYTE entropyBytes[32] = {};
-    if (!ReadCredentialEntropy(kCredEntropyPath, entropyBytes))
+    if (!ReadCredentialEntropy(kCredEntropyPath.c_str(), entropyBytes))
     {
         ProvLog("credential entropy missing or invalid");
         return false;
@@ -790,10 +909,10 @@ static bool DpapiUnprotectFile(const wchar_t* path, wchar_t* domain, wchar_t* us
 
         StringCchCopyW(domain, cch, wide[0] ? wide : L".");
         StringCchCopyW(user, cch, p1 + 1);
-        StringCchCopyW(pass, cch, p2 + 1);
+        if (pass && p2[1]) StringCchCopyW(pass, cch, p2 + 1);
         if (sid && p3)
             StringCchCopyW(sid, cch, p3 + 1);
-        ok = user[0] != 0 && pass[0] != 0;
+        ok = user[0] != 0 && (!pass || pass[0] != 0);
     } while (false);
 
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
@@ -810,10 +929,61 @@ static bool DpapiUnprotectFile(const wchar_t* path, wchar_t* domain, wchar_t* us
     SecureZeroMemory(entropyBytes, sizeof(entropyBytes));
     if (!ok)
     {
-        domain[0] = user[0] = pass[0] = 0;
+        domain[0] = user[0] = 0;
+        if (pass) pass[0] = 0;
         if (sid) sid[0] = 0;
     }
     return ok;
+}
+
+static std::wstring QualifiedAccount(const wchar_t* domain, const wchar_t* user)
+{
+    wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1] = {};
+    DWORD size = ARRAYSIZE(computer);
+    if (wcscmp(domain, L".") == 0 && GetComputerNameW(computer, &size))
+        domain = computer;
+    return std::wstring(domain) + L"\\" + user;
+}
+
+static std::wstring FindAccountSid(ICredentialProviderUserArray* users, DWORD count, const std::wstring& account,
+    const wchar_t* fallbackSid)
+{
+    std::vector<std::wstring> listedSids;
+    for (DWORD i = 0; i < count; ++i)
+    {
+        ICredentialProviderUser* user = nullptr;
+        if (FAILED(users->GetAt(i, &user)) || !user) continue;
+        PWSTR sid = nullptr;
+        PWSTR name = nullptr;
+        user->GetSid(&sid);
+        user->GetStringValue(PKEY_Identity_QualifiedUserName, &name);
+        if (sid && sid[0])
+            listedSids.emplace_back(sid);
+        bool matches = sid && sid[0] && name && _wcsicmp(name, account.c_str()) == 0;
+        CoTaskMemFree(name);
+        CoTaskMemFree(sid);
+        user->Release();
+        if (matches)
+            return listedSids.back();
+    }
+    if (fallbackSid && fallbackSid[0])
+    {
+        const auto saved = std::find(listedSids.begin(), listedSids.end(), std::wstring(fallbackSid));
+        if (saved != listedSids.end()) return *saved;
+    }
+
+    BYTE accountSid[SECURITY_MAX_SID_SIZE] = {};
+    DWORD sidSize = sizeof(accountSid);
+    wchar_t domain[256] = {};
+    DWORD domainSize = ARRAYSIZE(domain);
+    SID_NAME_USE use;
+    if (listedSids.empty() || !LookupAccountNameW(nullptr, account.c_str(), accountSid, &sidSize, domain, &domainSize, &use))
+        return L"";
+    PWSTR resolved = nullptr;
+    if (!ConvertSidToStringSidW(accountSid, &resolved)) return L"";
+    const auto match = std::find(listedSids.begin(), listedSids.end(), resolved);
+    LocalFree(resolved);
+    return match == listedSids.end() ? L"" : *match;
 }
 
 static void UnicodeStringInit(UNICODE_STRING* us, wchar_t* s)
@@ -892,7 +1062,8 @@ static HRESULT RetrieveNegotiateAuthPackage(ULONG* pul)
 class UnlockCredential : public ICredentialProviderCredential2
 {
 public:
-    UnlockCredential() : _ref(1), _cpus(CPUS_INVALID), _events(nullptr), _manualSubmit(false)
+    UnlockCredential() : _ref(1), _cpus(CPUS_INVALID), _events(nullptr), _manualSubmit(false),
+        _accountAvailable(true)
     {
         _sid[0] = 0;
         _requestNonce[0] = 0;
@@ -915,6 +1086,13 @@ public:
         StringCchCopyW(_sid, ARRAYSIZE(_sid), sid ? sid : L"");
     }
 
+    void SetAccount(const wchar_t* sid, const std::wstring& account, bool available)
+    {
+        StringCchCopyW(_sid, ARRAYSIZE(_sid), sid ? sid : L"");
+        _account = account;
+        _accountAvailable = available;
+    }
+
     void RefreshWarnUi()
     {
         if (!_events) return;
@@ -925,16 +1103,10 @@ public:
             swprintf_s(title, L"即将解锁  %d 秒", remain);
         else
             StringCchCopyW(title, 96, L"蓝牙解锁");
-        _events->SetFieldString(this, FID_TITLE, title);
         const wchar_t* hint = HintText();
-        if (hint)
-            _events->SetFieldString(this, FID_SUBTITLE, hint);
-        else if (warn)
-            _events->SetFieldString(this, FID_SUBTITLE, L"点下面「取消本次解锁」可停止");
-        else if (HasFreshPresence())
-            _events->SetFieldString(this, FID_SUBTITLE, L"设备在附近，按 Enter 解锁");
-        else
-            _events->SetFieldString(this, FID_SUBTITLE, L"点「点击解锁」，设备在旁边即可解开");
+        SetStatusText(title, hint ? hint :
+            (warn ? L"点下面「取消本次解锁」可停止" :
+                (HasFreshPresence() ? L"设备在附近，按 Enter 解锁" : L"点「点击解锁」，设备在旁边即可解开")));
     }
 
     IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv)
@@ -959,10 +1131,20 @@ public:
 
     IFACEMETHODIMP Advise(ICredentialProviderCredentialEvents* ev)
     {
+        if (ev) ev->AddRef();
         SafeRelease((IUnknown**)&_events);
         _events = ev;
-        if (_events) _events->AddRef();
         return S_OK;
+    }
+    void SetStatusText(const wchar_t* title, const wchar_t* subtitle)
+    {
+        auto* events = _events;
+        if (!events) return;
+        events->AddRef();
+        events->SetFieldString(this, FID_TITLE, title);
+        if (_events == events)
+            events->SetFieldString(this, FID_SUBTITLE, subtitle);
+        events->Release();
     }
     IFACEMETHODIMP UnAdvise()
     {
@@ -1061,21 +1243,13 @@ public:
         {
             bool requested = WriteNowFile();
             ProvLog(requested ? "user requested console click unlock" : "click unlock rejected: not console or write failed");
-            if (_events)
-            {
-                _events->SetFieldString(this, FID_TITLE, L"蓝牙解锁");
-                _events->SetFieldString(this, FID_SUBTITLE, requested ? L"正在确认设备" : L"请在本机锁屏上使用蓝牙解锁，并确认组件已正确安装");
-            }
+            SetStatusText(L"蓝牙解锁", requested ? L"正在确认设备" : L"请在本机锁屏上使用蓝牙解锁，并确认组件已正确安装");
             return S_OK;
         }
         if (fid != FID_CANCEL) return E_NOTIMPL;
         WriteCancelFile();
         ProvLog("user cancelled pending unlock");
-        if (_events)
-        {
-            _events->SetFieldString(this, FID_TITLE, L"已取消本次解锁");
-            _events->SetFieldString(this, FID_SUBTITLE, L"设备离开后再靠近才会再次解锁");
-        }
+        SetStatusText(L"已取消本次解锁", L"设备离开后再靠近才会再次解锁");
         return S_OK;
     }
 
@@ -1090,6 +1264,7 @@ public:
         ZeroMemory(pcpcs, sizeof(*pcpcs));
 
         // 自动解锁走 unlock.req；锁屏上按 Enter 由后台写的短时在场标记放行。
+        if (!_accountAvailable) return S_OK;
         char token[33] = {};
         bool requested = IsUnlockRequested(token);
         _manualSubmit = !requested;
@@ -1125,7 +1300,7 @@ public:
         }
 
         wchar_t domain[256] = {}, user[256] = {}, pass[256] = {}, fileSid[256] = {};
-        if (!DpapiUnprotectFile(kCredPath, domain, user, pass, fileSid, ARRAYSIZE(fileSid)))
+        if (!DpapiUnprotectFile(kCredPath.c_str(), domain, user, pass, fileSid, ARRAYSIZE(fileSid)))
         {
             WriteResult(token, "fail");
             if (requested) DeleteTrustedIpcFile(kReqPath);
@@ -1136,6 +1311,16 @@ public:
         }
         if (!_sid[0] && fileSid[0])
             StringCchCopyW(_sid, ARRAYSIZE(_sid), fileSid);
+        if (!_account.empty() && _wcsicmp(_account.c_str(), QualifiedAccount(domain, user).c_str()) != 0)
+        {
+            SecureZeroMemory(pass, sizeof(pass));
+            WriteResult(token, "fail");
+            if (requested) DeleteTrustedIpcFile(kReqPath);
+            ProvLog("GetSerialization: saved account changed");
+            SHStrDupW(L"已配置的 Windows 账号已变更。请重新进入锁屏后重试。", ppszOptionalStatusText);
+            *pcpsiOptionalStatusIcon = CPSI_ERROR;
+            return S_OK;
+        }
 
         // 请求/在场文件必须是 SYSTEM/Administrators 属主且无可被普通用户写入的 DACL。
         if (!IsTrustedIpcFile(requested ? kReqPath : kPresencePath))
@@ -1190,7 +1375,6 @@ public:
         _requestNonce[0] = 0;
         if (status != 0)
         {
-            WriteTextFileSddl(kHintPath.c_str(), "fail");
         // 连续人工提交失败会触发账户锁定策略：30 秒内忽略在场标记并撤掉它。
             if (_manualSubmit)
             {
@@ -1228,6 +1412,8 @@ private:
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus;
     ICredentialProviderCredentialEvents* _events;
     wchar_t _sid[256];
+    std::wstring _account;
+    bool _accountAvailable;
     char _requestNonce[33];
     bool _manualSubmit;
 };
@@ -1236,8 +1422,7 @@ class UnlockProvider : public ICredentialProvider, public ICredentialProviderSet
 {
 public:
     UnlockProvider() : _ref(1), _cpus(CPUS_INVALID), _events(nullptr), _upAdvise(0),
-        _cred(nullptr), _stop(nullptr), _thread(nullptr), _warnActive(false), _lastRemain(-1), _hintCode(0),
-        _presenceActive(false)
+        _cred(nullptr), _watchWindow(nullptr), _watchGeneration(0), _accountAvailable(true)
     {
         _userSid[0] = 0;
         InterlockedIncrement(&g_dllRef);
@@ -1280,7 +1465,7 @@ public:
         if (_cred) { _cred->Release(); _cred = nullptr; }
         _cred = new (std::nothrow) UnlockCredential();
         if (!_cred) return E_OUTOFMEMORY;
-        if (_userSid[0]) _cred->SetSid(_userSid);
+        _cred->SetAccount(_userSid, _account, _accountAvailable);
         ProvLog(cpus == CPUS_UNLOCK_WORKSTATION ? "SetUsageScenario unlock" : "SetUsageScenario logon");
         return _cred->RuntimeClassInitialize(cpus);
     }
@@ -1288,12 +1473,18 @@ public:
 
     IFACEMETHODIMP Advise(ICredentialProviderEvents* ev, UINT_PTR up)
     {
-        SafeRelease((IUnknown**)&_events);
+        if (ev) ev->AddRef();
+        UnAdvise();
         _events = ev;
-        if (_events) _events->AddRef();
         _upAdvise = up;
-        StartWatcher();
-        return S_OK;
+        if (!_events) return S_OK;
+        HRESULT hr = StartWatcher();
+        if (FAILED(hr))
+        {
+            UnAdvise();
+            ProvLog("failed to start lock-screen monitoring");
+        }
+        return hr;
     }
     IFACEMETHODIMP UnAdvise()
     {
@@ -1354,105 +1545,203 @@ public:
 
     IFACEMETHODIMP GetCredentialCount(DWORD* pdwCount, DWORD* pdwDefault, BOOL* pbAutoLogonWithDefault)
     {
-        *pdwCount = 1;
-        *pdwDefault = 0;
-        BOOL autoLogon = IsUnlockRequested() ? TRUE : FALSE;
+        const bool available = _cred && _accountAvailable;
+        *pdwCount = available ? 1 : 0;
+        *pdwDefault = available ? 0 : CREDENTIAL_PROVIDER_NO_DEFAULT;
+        BOOL autoLogon = available && IsUnlockRequested() ? TRUE : FALSE;
         *pbAutoLogonWithDefault = autoLogon;
         if (autoLogon) ProvLog("GetCredentialCount auto-logon");
         return S_OK;
     }
     IFACEMETHODIMP GetCredentialAt(DWORD i, ICredentialProviderCredential** ppcpc)
     {
-        if (i != 0 || !_cred) return E_INVALIDARG;
+        if (i != 0 || !_cred || !_accountAvailable) return E_INVALIDARG;
         return _cred->QueryInterface(IID_ICredentialProviderCredential, (void**)ppcpc);
     }
 
     IFACEMETHODIMP SetUserArray(ICredentialProviderUserArray* users)
     {
         _userSid[0] = 0;
+        _account.clear();
+        _accountAvailable = !users;
         if (!users) return S_OK;
         DWORD count = 0;
-        if (FAILED(users->GetCount(&count)) || count == 0) return S_OK;
-        ICredentialProviderUser* user = nullptr;
-        if (SUCCEEDED(users->GetAt(0, &user)) && user)
+        if (SUCCEEDED(users->GetCount(&count)))
         {
-            LPWSTR sid = nullptr;
-            if (SUCCEEDED(user->GetSid(&sid)) && sid)
+            if (count == 0)
+                _accountAvailable = true;
+            else
             {
-                StringCchCopyW(_userSid, ARRAYSIZE(_userSid), sid);
-                CoTaskMemFree(sid);
-                ProvLog("SetUserArray got SID");
+                wchar_t domain[256] = {}, username[256] = {}, fileSid[256] = {};
+                if (DpapiUnprotectFile(kCredPath.c_str(), domain, username, nullptr, fileSid, ARRAYSIZE(fileSid)))
+                {
+                    _account = QualifiedAccount(domain, username);
+                    std::wstring sid = FindAccountSid(users, count, _account, fileSid);
+                    if (!sid.empty())
+                    {
+                        StringCchCopyW(_userSid, ARRAYSIZE(_userSid), sid.c_str());
+                        ProvLog("SetUserArray got SID");
+                    }
+                    _accountAvailable = !sid.empty();
+                }
             }
-            user->Release();
         }
-        if (_cred && _userSid[0])
-            _cred->SetSid(_userSid);
+        if (_cred)
+            _cred->SetAccount(_userSid, _account, _accountAvailable);
         return S_OK;
     }
 
 private:
-    void StartWatcher()
+    enum : UINT { WatcherMessage = WM_APP + 1 };
+    enum : LPARAM { RefreshFields = 1, Reenumerate = 2 };
+
+    struct WatcherContext
     {
-        StopWatcher();
-        _stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        _thread = CreateThread(nullptr, 0, WatcherThread, this, 0, nullptr);
+        HWND window;
+        UINT_PTR generation;
+        HANDLE stop = nullptr;
+        HMODULE module = nullptr;
+
+        ~WatcherContext()
+        {
+            if (stop) CloseHandle(stop);
+        }
+
+        bool IsStopping() const { return WaitForSingleObject(stop, 0) != WAIT_TIMEOUT; }
+
+        void Post(LPARAM changes) const
+        {
+            if (!IsStopping())
+                PostMessageW(window, WatcherMessage, generation, changes);
+        }
+    };
+
+    static HRESULT LastWin32Failure()
+    {
+        const DWORD error = GetLastError();
+        return HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
     }
+
+    HRESULT StartWatcher()
+    {
+        _watchWindow = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        if (!_watchWindow) return LastWin32Failure();
+        if (!SetWindowSubclass(_watchWindow, WatcherWindowProc, 1, reinterpret_cast<DWORD_PTR>(this)))
+            return E_FAIL;
+
+        _stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!_stop) return LastWin32Failure();
+
+        static LONG64 generation = 0;
+        _watchGeneration = static_cast<UINT_PTR>(InterlockedIncrement64(&generation));
+        auto state = std::unique_ptr<WatcherContext>(new (std::nothrow) WatcherContext{ _watchWindow, _watchGeneration });
+        if (!state) return E_OUTOFMEMORY;
+        auto process = GetCurrentProcess();
+        if (!DuplicateHandle(process, _stop, process, &state->stop, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            return LastWin32Failure();
+
+        // The worker owns its signal and module reference until it stops.
+        if (g_hModule && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(g_hModule), &state->module))
+            return LastWin32Failure();
+
+        auto* workerState = state.release();
+        HANDLE thread = CreateThread(nullptr, 0, WatcherThread, workerState, 0, nullptr);
+        if (!thread)
+        {
+            HRESULT hr = LastWin32Failure();
+            if (workerState->module) FreeLibrary(workerState->module);
+            delete workerState;
+            return hr;
+        }
+        CloseHandle(thread);
+        return S_OK;
+    }
+
     void StopWatcher()
     {
-        if (_stop) SetEvent(_stop);
-        if (_thread)
+        _watchGeneration = 0;
+        auto window = _watchWindow;
+        _watchWindow = nullptr;
+        if (_stop)
         {
-            WaitForSingleObject(_thread, 2000);
-            CloseHandle(_thread);
-            _thread = nullptr;
+            SetEvent(_stop);
+            CloseHandle(_stop);
+            _stop = nullptr;
         }
-        if (_stop) { CloseHandle(_stop); _stop = nullptr; }
+        if (window)
+        {
+            RemoveWindowSubclass(window, WatcherWindowProc, 1);
+            DestroyWindow(window);
+        }
+    }
+
+    static LRESULT CALLBACK WatcherWindowProc(HWND window, UINT message, WPARAM generation, LPARAM changes,
+        UINT_PTR, DWORD_PTR data)
+    {
+        if (message != WatcherMessage)
+            return DefSubclassProc(window, message, generation, changes);
+
+        auto* self = reinterpret_cast<UnlockProvider*>(data);
+        if (self->_watchWindow != window || self->_watchGeneration != generation)
+            return 0;
+
+        // A Windows callback can re-enter UnAdvise or replace the credential.
+        self->AddRef();
+        if ((changes & Reenumerate) && self->_events)
+        {
+            auto* events = self->_events;
+            events->AddRef();
+            events->CredentialsChanged(self->_upAdvise);
+            events->Release();
+        }
+        if ((changes & RefreshFields) && self->_watchWindow == window &&
+            self->_watchGeneration == generation && self->_cred)
+        {
+            auto* credential = self->_cred;
+            credential->AddRef();
+            credential->RefreshWarnUi();
+            credential->Release();
+        }
+        self->Release();
+        return 0;
     }
 
     static DWORD WINAPI WatcherThread(LPVOID param)
     {
-        auto* self = (UnlockProvider*)param;
+        std::unique_ptr<WatcherContext> state(static_cast<WatcherContext*>(param));
         HANDLE pulse = CreatePulseEvent();
-        HANDLE waits[2] = { self->_stop, pulse };
+        HANDLE waits[2] = { state->stop, pulse };
+        bool warnActive = false;
+        int lastRemain = -1;
+        int lastHintCode = 0;
+        bool presenceActive = false;
         ULONGLONG waitingSince = 0;
+        bool unlockRequestActive = false;
         while (true)
         {
-            DWORD w = WaitForMultipleObjects(pulse ? 2 : 1, waits, FALSE, 400);
-            if (w == WAIT_OBJECT_0) break;
+            DWORD wait = WaitForMultipleObjects(pulse ? 2 : 1, waits, FALSE, 400);
+            if (wait != WAIT_TIMEOUT && wait != WAIT_OBJECT_0 + 1)
+            {
+                if (wait == WAIT_FAILED) ProvLog("lock-screen monitor wait failed");
+                break;
+            }
 
             int remain = 0;
             bool warn = GetWarnRemain(&remain);
+            bool warningStarted = warn && !warnActive;
+            bool refresh = warn != warnActive || (warn && remain != lastRemain);
+            warnActive = warn;
+            lastRemain = remain;
+
             // 未校验安全描述符的 req 不触发合成鼠标/键盘注入，避免被伪造文件用来干扰锁屏。
             bool unlockReq = IsUnlockRequested() && IsTrustedIpcFile(kReqPath);
 
-            if (warn && !self->_warnActive)
-            {
-                self->_warnActive = true;
-                if (self->_events)
-                    self->_events->CredentialsChanged(self->_upAdvise);
-                if (self->_cred)
-                    self->_cred->RefreshWarnUi();
-                // 只滑一次，把锁屏壁纸划开，倒计时磁贴才能看见；用户刚有输入时不需要。
-                if (!UserRecentlyActive()) DismissLockWallpaper();
-                ProvLog("pending unlock, show countdown");
-            }
-            else if (warn)
-            {
-                if (self->_cred && remain != self->_lastRemain)
-                    self->_cred->RefreshWarnUi();
-            }
-            else if (!warn && self->_warnActive)
-            {
-                self->_warnActive = false;
-                if (self->_cred)
-                    self->_cred->RefreshWarnUi();
-            }
-
             bool presence = HasFreshPresence();
-            if (presence != self->_presenceActive)
+            if (presence != presenceActive)
             {
-                self->_presenceActive = presence;
-                if (self->_cred) self->_cred->RefreshWarnUi();
+                presenceActive = presence;
+                refresh = true;
             }
 
             int hintCode = HintCode();
@@ -1461,27 +1750,46 @@ private:
                 if (!waitingSince) waitingSince = GetTickCount64();
                 if (GetTickCount64() - waitingSince >= 25000)
                 {
-                    WriteTextFileSddl(kHintPath.c_str(), "timeout");
+                    WriteHintFile("timeout");
                     hintCode = 4;
                 }
             }
             else waitingSince = 0;
-            if (self->_cred && hintCode != self->_hintCode)
+            if (hintCode != lastHintCode)
             {
-                self->_hintCode = hintCode;
-                self->_cred->RefreshWarnUi();
+                lastHintCode = hintCode;
+                refresh = true;
             }
 
-            self->_lastRemain = remain;
+            if (refresh)
+                state->Post(RefreshFields | (warningStarted ? Reenumerate : 0));
 
-            if (unlockReq && self->_events)
+            if (warningStarted && !state->IsStopping())
             {
-                if (!UserRecentlyActive()) DismissLockWallpaper();
+                // 只滑一次，把锁屏壁纸划开，倒计时磁贴才能看见；用户刚有输入时不需要。
+                if (!UserRecentlyActive()) DismissLockWallpaper(state->stop);
+                ProvLog("pending unlock, show countdown");
+            }
+
+            if (unlockReq && !state->IsStopping())
+            {
+                if (!unlockRequestActive)
+                {
+                    unlockRequestActive = true;
+                    if (!UserRecentlyActive()) DismissLockWallpaper(state->stop);
+                }
                 ProvLog("CredentialsChanged");
-                self->_events->CredentialsChanged(self->_upAdvise);
+                state->Post(Reenumerate);
+            }
+            else
+            {
+                unlockRequestActive = false;
             }
         }
         if (pulse) CloseHandle(pulse);
+        HMODULE module = state->module;
+        state.reset();
+        if (module) FreeLibraryAndExitThread(module, 0);
         return 0;
     }
 
@@ -1490,13 +1798,12 @@ private:
     ICredentialProviderEvents* _events;
     UINT_PTR _upAdvise;
     UnlockCredential* _cred;
-    HANDLE _stop;
-    HANDLE _thread;
+    HWND _watchWindow;
+    UINT_PTR _watchGeneration;
+    HANDLE _stop = nullptr;
     wchar_t _userSid[128];
-    bool _warnActive;
-    int _lastRemain;
-    int _hintCode;
-    bool _presenceActive;
+    std::wstring _account;
+    bool _accountAvailable;
 };
 
 class ClassFactory : public IClassFactory
@@ -1544,7 +1851,6 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
     {
         g_hModule = h;
         DisableThreadLibraryCalls(h);
-        ProvLog("DllMain attach");
     }
     return TRUE;
 }

@@ -12,8 +12,8 @@ namespace UnlockServer
     public static class LogHelper
     {
         private static readonly object lockObj = new object();
+        private static readonly string logDirectory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Logs");
         private static string logFilePath;
-        private static string logDirectory;
         private static string attemptedDirectory;
         private static string hardenedDirectory;
         private static string attemptedFilePath;
@@ -26,9 +26,8 @@ namespace UnlockServer
         {
             try
             {
-                logDirectory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Logs");
                 logFilePath = Path.Combine(logDirectory, $"log_{DateTime.Now:yyyyMMdd}.txt");
-                EnsureLogDirectory();
+                EnsureLogDirectory(logDirectory);
                 TryRestrictLogFile(logFilePath);
                 InitializeLineCount();
             }
@@ -39,9 +38,15 @@ namespace UnlockServer
             }
         }
 
-        private static void EnsureLogDirectory()
+        private static void EnsureLogDirectory(string directory)
         {
-            if (string.IsNullOrEmpty(logDirectory)) return;
+            if (string.IsNullOrEmpty(directory)) return;
+            if (!string.Equals(directory, logDirectory, StringComparison.OrdinalIgnoreCase))
+            {
+                // 非默认注入目录（测试）只创建目录，不收紧 ACL。
+                Directory.CreateDirectory(directory);
+                return;
+            }
             if (string.Equals(attemptedDirectory, logDirectory, StringComparison.OrdinalIgnoreCase)) return;
             attemptedDirectory = logDirectory;
 
@@ -145,14 +150,15 @@ namespace UnlockServer
 
         public static void WriteLine(string message)
         {
-            string logMessage = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}";
+            var now = DateTime.Now;
+            string logMessage = $"[{now:yyyy-MM-dd HH:mm:ss}] {message}";
 
 #if DEBUG
             System.Diagnostics.Debug.WriteLine(logMessage);
 #endif
-            Console.WriteLine(logMessage);
+            WriteToConsole(logMessage);
 
-            WriteToFile(logMessage);
+            WriteToFile(logDirectory, logMessage, now);
         }
 
         public static void WriteLine(string format, params object[] args)
@@ -160,14 +166,28 @@ namespace UnlockServer
             WriteLine(string.Format(format, args));
         }
 
-        private static void WriteToFile(string message)
+        private static void WriteToConsole(string message)
+        {
+            try { Console.WriteLine(message); }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+        }
+
+        private static void WriteToFile(string directory, string message, DateTime now)
         {
             try
             {
                 lock (lockObj)
                 {
                     if (string.IsNullOrEmpty(logFilePath)) return;
-                    EnsureLogDirectory();
+                    var todayPath = Path.Combine(directory, $"log_{now:yyyyMMdd}.txt");
+                    if (!string.Equals(logFilePath, todayPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        logFilePath = todayPath;
+                        attemptedFilePath = null;
+                        InitializeLineCount();
+                    }
+                    EnsureLogDirectory(directory);
                     EnsureLogFileExists();
                     TryRestrictLogFile(logFilePath);
 
@@ -189,7 +209,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"写入日志文件失败: {LogRedactor.ForException(ex)}");
+                WriteToConsole($"写入日志文件失败: {LogRedactor.ForException(ex)}");
             }
         }
 

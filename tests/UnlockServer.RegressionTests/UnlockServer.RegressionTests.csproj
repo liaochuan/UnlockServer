@@ -32,6 +32,7 @@
     <Compile Include="../../UnlockServer.Wpf/Utils/PresenceThrottle.cs" Link="PresenceThrottle.cs" />
     <Compile Include="../../UnlockServer.Wpf/Utils/SessionSwitchClass.cs" Link="SessionSwitchClass.cs" />
     <Compile Include="../../UnlockServer.Wpf/Utils/RemoteUnlockProtocol.cs" Link="RemoteUnlockProtocol.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Utils/RemoteUnlockPayload.cs" Link="RemoteUnlockPayload.cs" />
     <Compile Include="../../UnlockServer.Wpf/Utils/SslTcpClient.cs" Link="SslTcpClient.cs" />
     <Compile Include="../../UnlockServer.Wpf/Services/UnlockPhoneAdvertisement.cs" Link="UnlockPhoneAdvertisement.cs" />
     <Compile Include="../../UnlockServer.Wpf/Services/UnlockPhoneBeacon.cs" Link="UnlockPhoneBeacon.cs" />

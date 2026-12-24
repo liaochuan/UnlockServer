@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading;
 using UnlockServer.Services;
 
 namespace UnlockServer
@@ -18,8 +19,9 @@ namespace UnlockServer
 
         #region Win32 API
 
-        [DllImport("user32.dll")]
-        private static extern void LockWorkStation();
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool LockWorkStation();
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
@@ -150,6 +152,10 @@ namespace UnlockServer
             return !string.IsNullOrEmpty(ip) && port > 0 && hasCredentials;
         }
 
+        internal static bool IsRemoteUnlockConfigured(string host, int port, string username, string password) =>
+            port > 0 && !string.IsNullOrEmpty(host) &&
+            !string.IsNullOrEmpty(username) && !string.IsNullOrEmpty(password);
+
         /// <summary>
         /// 仅探测解锁服务端口并完成 TLS 证书校验，不发送凭据。
         /// </summary>
@@ -216,10 +222,15 @@ namespace UnlockServer
         /// <summary>
         /// 尝试远程解锁。返回值表示是否已配置并发起尝试，ok 为解锁结果，error 为通用失败原因。
         /// </summary>
-        public static bool TryUnlockRemote(out bool ok, out string error)
+        public static bool TryUnlockRemote(out bool ok, out string error, CancellationToken cancellation = default)
         {
             ok = false;
             error = null;
+            if (cancellation.IsCancellationRequested)
+            {
+                error = "远程解锁已取消";
+                return false;
+            }
             if (!isConfigVal())
             {
                 error = "远程解锁未配置";
@@ -240,8 +251,14 @@ namespace UnlockServer
                     error = "远程解锁配置不完整";
                     return false;
                 }
-                ok = UnlockPc(ip, port, loadedUsername, loadedPassword);
+                ok = UnlockPc(ip, port, loadedUsername, loadedPassword, cancellation);
                 loadedPassword = null;
+                if (cancellation.IsCancellationRequested)
+                {
+                    ok = false;
+                    error = "远程解锁已取消";
+                    return false;
+                }
                 if (!ok) error = "远程解锁失败";
                 return true;
             }
@@ -256,9 +273,9 @@ namespace UnlockServer
         /// <summary>
         /// 解锁电脑
         /// </summary>
-        public static bool UnlockPc()
+        public static bool UnlockPc(CancellationToken cancellation = default)
         {
-            TryUnlockRemote(out var ok, out _);
+            TryUnlockRemote(out var ok, out _, cancellation);
             return ok;
         }
 
@@ -267,21 +284,23 @@ namespace UnlockServer
         /// RemoteProtocolMode 为 legacy（默认）时兼容旧服务端，保留本地会话判定；
         /// 为 v2 时必须校验响应 nonce/ts/ok，且不参考本地会话状态，失败不降级。
         /// </summary>
-        public static bool UnlockPc(string ip, int port, string username, string pwd)
+        public static bool UnlockPc(string ip, int port, string username, string pwd, CancellationToken cancellation = default)
         {
             return RemoteUnlockProtocol.ExecuteUnlock(remoteProtocolMode, ip, port, username, pwd,
-                tlsSpkiPinSha256, IsSessionLocked, out _);
+                tlsSpkiPinSha256, IsSessionLocked, out _, cancellation);
         }
 
         /// <summary>
         /// 锁定电脑
         /// </summary>
-        public static void LockPc()
+        public static bool LockPc()
         {
 #if DEBUG
             LogHelper.WriteLine("调用锁定设备功能");
 #endif
-            LockWorkStation();
+            if (LockWorkStation()) return true;
+            LogHelper.WriteLine($"Windows 未接受锁屏请求，错误码: {Marshal.GetLastWin32Error()}");
+            return false;
         }
 
         /// <summary>
@@ -289,7 +308,9 @@ namespace UnlockServer
         /// </summary>
         public static uint CurrentSessionId => (uint)Process.GetCurrentProcess().SessionId;
 
-        public static bool IsSessionLocked() => QuerySessionLocked(CurrentSessionId) ?? false;
+        public static bool IsSessionLocked() => QueryCurrentSessionLocked() ?? false;
+
+        internal static bool? QueryCurrentSessionLocked() => QuerySessionLocked(CurrentSessionId);
 
         internal static bool? QuerySessionLocked(uint sessionId)
         {

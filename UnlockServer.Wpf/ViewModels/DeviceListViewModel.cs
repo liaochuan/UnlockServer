@@ -376,14 +376,18 @@ namespace UnlockServer.ViewModels
                 return;
             }
 
-            // 通过事件通知选择完成
-            var type = SelectedDevice.Type == "BLE" ? 2 : 1;
+            ConfirmSelection(SelectedDevice);
+        }
+
+        private void ConfirmSelection(BluetoothDeviceModel device)
+        {
+            var type = device.Type == "BLE" ? 2 : 1;
             if (_bluetoothType == 1 || _bluetoothType == 2)
                 type = _bluetoothType;
 
             OnDeviceSelected?.Invoke(this, new DeviceSelectedEventArgs
             {
-                Address = $"{SelectedDevice.DisplayName}[{SelectedDevice.Address}]",
+                Address = $"{device.DisplayName}[{device.Address}]",
                 BluetoothType = type
             });
         }
@@ -399,14 +403,14 @@ namespace UnlockServer.ViewModels
             var device = _bluetoothService.AddManualDevice(ManualAddress, type: _bluetoothType);
             if (device == null)
             {
-                MessageDialog.ShowError("无法添加该地址");
+                if (_bluetoothType == 0)
+                    MessageDialog.ShowWarning("无法识别该地址的蓝牙类型，请先选择「经典」或「BLE」再手动绑定。");
+                else
+                    MessageDialog.ShowError("无法添加该地址");
                 return;
             }
 
-            AddOrUpdateDevice(device);
-            SelectedDevice = Devices.FirstOrDefault(d =>
-                d.Address.Equals(device.Address, StringComparison.OrdinalIgnoreCase));
-            SelectDevice(null);
+            ConfirmSelection(device);
         }
 
         #endregion
@@ -496,13 +500,13 @@ namespace UnlockServer.ViewModels
                 existing.Rssi = rssi;
                 existing.Type = device.Type;
                 existing.LastSeen = device.LastSeen;
+                existing.SignalTimestamp = device.SignalTimestamp;
                 existing.IsConnected = device.IsConnected;
                 existing.IsUnlockPhone = device.IsUnlockPhone;
                 existing.IsUnpairedPhoneBeacon = device.IsUnpairedPhoneBeacon;
                 if (device.BeaconPayload != null)
                     existing.BeaconPayload = (byte[])device.BeaconPayload.Clone();
-                if (device.IsPaired)
-                    existing.IsPaired = true;
+                existing.IsPaired = device.IsPaired;
             }
             else
             {

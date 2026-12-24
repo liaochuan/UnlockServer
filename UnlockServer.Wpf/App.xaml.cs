@@ -1,7 +1,9 @@
 using System;
 using System.Threading;
 using System.Windows;
+using UnlockServer.Models;
 using UnlockServer.Services;
+using UnlockServer.Views;
 
 namespace UnlockServer
 {
@@ -31,6 +33,8 @@ namespace UnlockServer
 
             if (!createdNew)
             {
+                _mutex.Dispose();
+                _mutex = null;
                 MessageBox.Show("程序已经在运行中！", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
                 Current.Shutdown();
                 return;
@@ -50,6 +54,14 @@ namespace UnlockServer
                 LogHelper.WriteLine("启动时收紧文件权限失败: " + LogRedactor.ForException(ex));
             }
             LocalUnlock.HardenDataDirectoryOnStartup();
+
+            var settings = LoadStartupSettings();
+            if (settings == null)
+            {
+                Shutdown(1);
+                return;
+            }
+
             LocalUnlock.EnsureInstalled();
 
             // 全局异常处理
@@ -57,6 +69,23 @@ namespace UnlockServer
             AppDomain.CurrentDomain.UnhandledException += CurrentDomain_UnhandledException;
 
             base.OnStartup(e);
+            MainWindow = new MainWindow(settings);
+            MainWindow.Show();
+        }
+
+        private static AppSettings LoadStartupSettings()
+        {
+            while (true)
+            {
+                try { return ConfigService.Instance.LoadSettings(); }
+                catch
+                {
+                    var choice = MessageBox.Show(
+                        "无法读取配置。请确认配置文件可读取，或关闭正在使用配置的程序，然后点「确定」重试。点「取消」退出。",
+                        "启动失败", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
+                    if (choice != MessageBoxResult.OK) return null;
+                }
+            }
         }
 
         private void App_DispatcherUnhandledException(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
@@ -81,4 +110,3 @@ namespace UnlockServer
         }
     }
 }
-
