@@ -1210,6 +1210,13 @@ class Program
             Call(vm, "RefreshDeviceList");
             Assert(vm.Devices.Count == 3 && vm.Devices[0].IsUnlockPhone && vm.Devices[1].IsUnlockPhone,
                 "UnlockPhone broadcasts must be pinned first including unpaired candidates");
+            var pairedPhone = vm.Devices.Single(d => d.Address == "phone:918ef2367d1ea6d9");
+            var unpairedPhone = vm.Devices.Single(d => d.IsUnpairedPhoneBeacon);
+            var watchDevice = vm.Devices.Single(d => d.Address == "AA:BB:CC:DD:EE:FF");
+            Assert(pairedPhone.IsPaired && pairedPhone.IsUnlockPhone && !pairedPhone.IsUnpairedPhoneBeacon,
+                "paired unlock phone must be marked as paired for the device list badge");
+            Assert(!unpairedPhone.IsPaired && !watchDevice.IsPaired,
+                "unpaired phone candidate and ordinary unpaired devices must not be marked as paired");
             vm.IsUnlockPhoneFilter = true;
             Assert(vm.BluetoothType == 3 && vm.Devices.Count == 2 && vm.Devices.All(d => d.IsUnlockPhone),
                 "解锁广播 filter must show only UnlockPhone broadcasts");

@@ -74,6 +74,48 @@ class WindowsServiceSmoke
             var current = File.ReadAllText(Path.Combine(directory, $"log_{afterMidnight:yyyyMMdd}.txt"));
             Check(previous.Trim() == "before midnight" && current.Trim() == "after midnight",
                 "logging recovers from a directory failure and switches files after midnight");
+
+            var retention = Path.Combine(root, "Retention");
+            Directory.CreateDirectory(retention);
+            var active = Path.Combine(retention, "log_20260101.txt");
+            File.WriteAllText(active, "active");
+            File.SetLastWriteTimeUtc(active, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            var expiredDaily = Path.Combine(retention, "log_20251201.txt");
+            File.WriteAllText(expiredDaily, "old daily");
+            File.SetLastWriteTimeUtc(expiredDaily, new DateTime(2025, 12, 1, 0, 0, 0, DateTimeKind.Utc));
+            var backups = new[]
+            {
+                "log_20251228_010101.txt",
+                "log_20251229_010101.txt",
+                "log_20251230_010101.txt",
+                "log_20251231_010101.txt"
+            };
+            for (int i = 0; i < backups.Length; i++)
+            {
+                var path = Path.Combine(retention, backups[i]);
+                File.WriteAllText(path, backups[i]);
+                File.SetLastWriteTimeUtc(path, new DateTime(2025, 12, 28 + i, 1, 1, 1, DateTimeKind.Utc));
+            }
+            var unrelated = Path.Combine(retention, "log_custom.txt");
+            File.WriteAllText(unrelated, "unrelated");
+            File.SetLastWriteTimeUtc(unrelated, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            var notes = Path.Combine(retention, "notes.txt");
+            File.WriteAllText(notes, "notes");
+
+            var cleanup = typeof(UnlockServer.LogHelper).GetMethod("CleanupOldLogFiles",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            Check(cleanup != null, "log retention cleanup method must exist");
+            var cleanupNow = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+            int deleted = (int)cleanup.Invoke(null, new object[] { retention, cleanupNow, active, 3, 30 });
+            Check(deleted == 2, "log retention must delete expired and excess backups");
+            Check(File.Exists(active) && File.Exists(unrelated) && File.Exists(notes),
+                "log retention must keep active log, unrelated log-like file and non-log files");
+            Check(File.Exists(Path.Combine(retention, backups[1])) &&
+                  File.Exists(Path.Combine(retention, backups[2])) &&
+                  File.Exists(Path.Combine(retention, backups[3])),
+                "log retention must keep newest backups up to the count limit");
+            Check(!File.Exists(expiredDaily) && !File.Exists(Path.Combine(retention, backups[0])),
+                "log retention must delete logs older than the age limit and beyond the count limit");
         }
         finally { Directory.Delete(root, true); }
     }

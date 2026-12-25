@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -20,6 +21,8 @@ namespace UnlockServer
         private static bool directoryWarningReported;
         private static readonly int maxLogFileSizeInMB = 10;
         private static readonly int maxLogFileLines = 10000;
+        private static readonly int maxRetainedLogFiles = 100;
+        private static readonly int maxLogRetentionDays = 30;
         private static int currentLineCount = 0;
 
         static LogHelper()
@@ -30,6 +33,7 @@ namespace UnlockServer
                 EnsureLogDirectory(logDirectory);
                 TryRestrictLogFile(logFilePath);
                 InitializeLineCount();
+                CleanupOldLogFiles(logDirectory, DateTime.Now, logFilePath, maxRetainedLogFiles, maxLogRetentionDays);
             }
             catch (Exception ex)
             {
@@ -181,7 +185,8 @@ namespace UnlockServer
                 {
                     if (string.IsNullOrEmpty(logFilePath)) return;
                     var todayPath = Path.Combine(directory, $"log_{now:yyyyMMdd}.txt");
-                    if (!string.Equals(logFilePath, todayPath, StringComparison.OrdinalIgnoreCase))
+                    bool dayChanged = !string.Equals(logFilePath, todayPath, StringComparison.OrdinalIgnoreCase);
+                    if (dayChanged)
                     {
                         logFilePath = todayPath;
                         attemptedFilePath = null;
@@ -198,6 +203,8 @@ namespace UnlockServer
                         EnsureLogFileExists();
                         TryRestrictLogFile(logFilePath);
                     }
+                    if (dayChanged || !string.IsNullOrEmpty(rotatedBackup))
+                        CleanupOldLogFiles(directory, now, logFilePath, maxRetainedLogFiles, maxLogRetentionDays);
 
                     using (StreamWriter sw = new StreamWriter(logFilePath, true, Encoding.UTF8))
                     {
@@ -211,6 +218,87 @@ namespace UnlockServer
             {
                 WriteToConsole($"写入日志文件失败: {LogRedactor.ForException(ex)}");
             }
+        }
+
+        /// <summary>
+        /// 删除超过保留天数或数量上限的历史日志（仅匹配 log_yyyyMMdd.txt / log_yyyyMMdd_HHmmss.txt）；
+        /// 当前活动日志、非日志文件与重解析点一律跳过，删除失败不影响正常写日志。
+        /// </summary>
+        private static int CleanupOldLogFiles(string directory, DateTime now, string activeLogFilePath,
+            int maxFiles, int maxAgeDays)
+        {
+            int deleted = 0;
+            try
+            {
+                if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory)) return 0;
+                string activeFullPath = string.IsNullOrEmpty(activeLogFilePath)
+                    ? null
+                    : Path.GetFullPath(activeLogFilePath);
+                DateTime cutoffUtc = now.ToUniversalTime().AddDays(-Math.Max(0, maxAgeDays));
+                var candidates = new List<FileInfo>();
+                foreach (string path in Directory.EnumerateFiles(directory, "log_*.txt", SearchOption.TopDirectoryOnly))
+                {
+                    try
+                    {
+                        var info = new FileInfo(path);
+                        if (!info.Exists || !IsLogFileName(info.Name)) continue;
+                        if (activeFullPath != null &&
+                            string.Equals(info.FullName, activeFullPath, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if ((info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        candidates.Add(info);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                candidates.Sort((left, right) =>
+                {
+                    int compared = right.LastWriteTimeUtc.CompareTo(left.LastWriteTimeUtc);
+                    return compared != 0 ? compared : string.CompareOrdinal(right.Name, left.Name);
+                });
+
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    bool beyondCount = maxFiles >= 0 && i >= maxFiles;
+                    bool tooOld = maxAgeDays >= 0 && candidates[i].LastWriteTimeUtc < cutoffUtc;
+                    if (!beyondCount && !tooOld) continue;
+                    try
+                    {
+                        File.Delete(candidates[i].FullName);
+                        deleted++;
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return deleted;
+        }
+
+        private static bool IsLogFileName(string fileName)
+        {
+            if (string.IsNullOrEmpty(fileName) ||
+                !fileName.StartsWith("log_", StringComparison.OrdinalIgnoreCase) ||
+                !fileName.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
+                return false;
+            int stemLength = fileName.Length - "log_".Length - ".txt".Length;
+            if (stemLength != 8 && stemLength != 15) return false;
+            for (int i = 0; i < stemLength; i++)
+            {
+                char ch = fileName["log_".Length + i];
+                if (i == 8)
+                {
+                    if (stemLength != 15 || ch != '_') return false;
+                    continue;
+                }
+                if (ch < '0' || ch > '9') return false;
+            }
+            return true;
         }
 
         private static string CheckAndRotateLogFile()

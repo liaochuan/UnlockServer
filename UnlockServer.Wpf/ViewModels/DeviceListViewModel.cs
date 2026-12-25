@@ -490,6 +490,8 @@ namespace UnlockServer.ViewModels
         private void AddOrUpdateDevice(BluetoothDeviceModel device)
         {
             var rssi = device.HasRecentSignal(DateTime.Now, _presenceTimeout) ? device.Rssi : (short)-100;
+            bool isPairedPhone = device.IsUnlockPhone && !device.IsUnpairedPhoneBeacon &&
+                BoundDevice.IsPhoneLogicalAddress(device.Address);
             var existing = Devices.FirstOrDefault(d => 
                 d.Address.Equals(device.Address, StringComparison.OrdinalIgnoreCase));
 
@@ -506,7 +508,7 @@ namespace UnlockServer.ViewModels
                 existing.IsUnpairedPhoneBeacon = device.IsUnpairedPhoneBeacon;
                 if (device.BeaconPayload != null)
                     existing.BeaconPayload = (byte[])device.BeaconPayload.Clone();
-                existing.IsPaired = device.IsPaired;
+                existing.IsPaired = device.IsPaired || isPairedPhone;
             }
             else
             {
@@ -516,6 +518,7 @@ namespace UnlockServer.ViewModels
                     // UI owns its models; scanner updates never raise WPF notifications.
                     var copy = device.Copy();
                     copy.Rssi = rssi;
+                    copy.IsPaired = device.IsPaired || isPairedPhone;
                     Devices.Add(copy);
                     OnPropertyChanged(nameof(ShowScanningHint));
                 }
